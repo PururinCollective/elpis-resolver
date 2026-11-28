@@ -26,7 +26,7 @@ Every file opens with what it is:
 
 ```c
 /*
- * conflict.c -- identify (and, for systemd-resolved, clear) a port conflict.
+ * conflict.c -- identify, and where elpis may, clear a port conflict.
  */
 ```
 

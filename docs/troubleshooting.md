@@ -201,9 +201,34 @@ WARN  systemd-resolved will come back on reboot, or as soon as anything asks
 INFO  listening with 8 workers
 ```
 
+- Its varlink sockets, `systemd-resolved-monitor.socket` and
+  `systemd-resolved-varlink.socket` (systemd 258 and later), are stopped
+  first. Left listening, they start resolved again the moment any program asks
+  it something, and it takes the port back.
 - `stop-systemd-resolved: no` makes it refuse instead.
-- Nothing else is ever stopped: an unrelated daemon on the port is reported and
-  Elpis exits.
+- On a systemd host nothing else is ever stopped: an unrelated daemon on the
+  port is reported and Elpis exits. Its unit is systemd's to stop.
+
+**On a host without systemd** (OpenRC, runit, s6, SysV init: Alpine, Void,
+Devuan, Gentoo), running as root, Elpis stops whatever holds the port, with
+SIGTERM and then SIGKILL 5 s later if it's still there:
+
+```
+WARN  dnsmasq (pid 812) is listening on 0.0.0.0:53/udp,
+      which conflicts with 'listen: 0.0.0.0:53'
+WARN    command: /usr/sbin/dnsmasq --conf-file=/etc/dnsmasq.conf
+INFO  stopping dnsmasq (pid 812) so the port can be bound cleanly
+INFO  dnsmasq (pid 812) stopped
+WARN  dnsmasq will start again with the next boot, or whenever its init
+      script runs; to keep the port, disable it there
+INFO  listening with 8 workers
+```
+
+- It never stops init, Elpis itself, or the process that started Elpis.
+- When a supervisor (an inittab `respawn` line, runit, s6, OpenRC's
+  `supervise-daemon`) starts it straight back up, Elpis says so and exits:
+  stop it through the supervisor.
+- `stop-port-owner: no` makes it refuse instead.
 
 ### Under the shipped systemd unit
 

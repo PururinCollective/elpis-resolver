@@ -243,6 +243,19 @@ x86-64, stripped. Copy it to any Linux of the same architecture and run it.
 usual glibc warnings about static linking don't apply. On Alpine the same
 command builds against musl, which usually gives a smaller binary.</sub>
 
+A static link needs the static C library (`libc.a`, `libm.a`). Debian and
+Ubuntu install it with the compiler; Red Hat's family doesn't. Without it,
+`make static` stops at once and says what to install:
+
+```bash
+sudo dnf --enablerepo=crb install glibc-static          # Alma, Rocky 9 and later
+sudo dnf --enablerepo=powertools install glibc-static   # Alma, Rocky 8
+```
+
+On RHEL itself, enable CodeReady Builder first. `make static-check` asks the
+question on its own. `contrib/elpis-update.sh` asks it too, and builds a
+dynamically linked binary when the answer is no.
+
 ## 🌍 Cross-compiling
 
 The Makefile picks the SIMD kernels from `UNAME_M`, which defaults to the

@@ -48,6 +48,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 static int g_pass, g_fail;
 
@@ -1471,6 +1473,160 @@ static void test_listen_absent(void)
 }
 
 /* ================================================================== */
+#if defined(__linux__)
+/* Bind a UDP socket on 127.0.0.1 (port 0: any free one).  Returns the fd. */
+static int bind_loopback_udp(uint16_t *port)
+{
+    struct sockaddr_in sin;
+    socklen_t len = sizeof sin;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (fd < 0)
+        return -1;
+    memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons(*port);
+    if (bind(fd, (struct sockaddr *)&sin, sizeof sin) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sin, &len) != 0) {
+        close(fd);
+        return -1;
+    }
+    *port = ntohs(sin.sin_port);
+    return fd;
+}
+
+/*
+ * A child that holds a UDP port on 127.0.0.1 and waits, reporting the port
+ * through a pipe.  With `respawn`, the child is a supervisor in a process
+ * group of its own instead, which starts a new holder on the same port each
+ * time the last one dies, as runit or an inittab 'respawn' line would.
+ * Only async-signal-safe calls after fork(): the test binary has threads.
+ */
+static pid_t spawn_port_holder(uint16_t *port, int respawn)
+{
+    int p[2];
+    pid_t pid;
+
+    if (pipe(p) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        uint16_t pt = 0;
+        int first = 1;
+        close(p[0]);
+        if (respawn) {
+            /* The supervisor picks the port, so every holder uses it. */
+            int fd = bind_loopback_udp(&pt);
+            if (fd < 0)
+                _exit(1);
+            close(fd);
+            setpgid(0, 0);
+        }
+        for (;;) {
+            pid_t h = respawn ? fork() : 0;
+            if (h < 0)
+                _exit(1);
+            if (h == 0) {
+                if (bind_loopback_udp(&pt) < 0)
+                    _exit(1);
+                /* Only the first reports: the reader has gone after that. */
+                if (first && write(p[1], &pt, sizeof pt) != (ssize_t)sizeof pt)
+                    _exit(1);
+                for (;;)
+                    pause();
+            }
+            first = 0;
+            while (waitpid(h, NULL, 0) < 0 && errno == EINTR)
+                ;
+        }
+    }
+    close(p[1]);
+    if (read(p[0], port, sizeof *port) != (ssize_t)sizeof *port) {
+        close(p[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    close(p[0]);
+    return pid;
+}
+#endif
+
+/*
+ * stop-port-owner: elpis stops what holds the port on a host without
+ * systemd.  Run against children of this process on 127.0.0.1, so it needs
+ * neither root nor port 53.
+ */
+static void test_stop_port_owner(void)
+{
+#if defined(__linux__)
+    elpis_addr_t want;
+    elpis_conflict_t k;
+    uint16_t port = 0;
+    char spec[32];
+    pid_t pid;
+    int fd, status = 0;
+
+    /* Never itself. */
+    fd = bind_loopback_udp(&port);
+    snprintf(spec, sizeof spec, "127.0.0.1@%u", port);
+    elpis_addr_parse(&want, spec, port);
+    elpis_log_set_level(ELPIS_LOG_FATAL);     /* the refusals are the point */
+    CHECK(fd >= 0 && elpis_conflict_find(&want, &k) && k.identified &&
+          k.pid == (long)getpid() &&
+          elpis_stop_port_owner(&want, &k) == ELPIS_ERR,
+          "stop-port-owner refuses to stop elpis itself");
+    elpis_log_set_level(ELPIS_LOG_ERROR);
+    if (fd >= 0)
+        close(fd);
+
+    /* An ordinary holder: stopped with SIGTERM, and the port is free. */
+    port = 0;
+    pid = spawn_port_holder(&port, 0);
+    snprintf(spec, sizeof spec, "127.0.0.1@%u", port);
+    elpis_addr_parse(&want, spec, port);
+    CHECK(pid > 0 && elpis_conflict_find(&want, &k) && k.identified &&
+          k.pid == (long)pid,
+          "the holder of a loopback port is named (pid %ld, want %ld)",
+          k.pid, (long)pid);
+    elpis_log_set_level(ELPIS_LOG_FATAL);
+    CHECK(pid > 0 && elpis_stop_port_owner(&want, &k) == ELPIS_OK &&
+          !elpis_conflict_find(&want, &k),
+          "stop-port-owner stops the holder and the port comes free");
+    elpis_log_set_level(ELPIS_LOG_ERROR);
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+            ;
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM,
+              "it was stopped with SIGTERM (status %d)", status);
+    }
+
+    /* A holder that a supervisor starts straight back up: refuse, rather
+     * than bind and share the port with the new copy. */
+    port = 0;
+    pid = spawn_port_holder(&port, 1);
+    snprintf(spec, sizeof spec, "127.0.0.1@%u", port);
+    elpis_addr_parse(&want, spec, port);
+    elpis_log_set_level(ELPIS_LOG_FATAL);
+    CHECK(pid > 0 && elpis_conflict_find(&want, &k) && k.identified &&
+          elpis_stop_port_owner(&want, &k) == ELPIS_ERR,
+          "stop-port-owner gives up on a holder that is respawned");
+    elpis_log_set_level(ELPIS_LOG_ERROR);
+    if (pid > 0) {
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+            ;
+    }
+#endif
+}
+
 static void test_conflict(void)
 {
     elpis_addr_t addr, want;
@@ -1612,6 +1768,8 @@ static void test_conflict(void)
         CHECK(!elpis_conflict_collides(&bound, &want),
               "different families do not collide");
     }
+
+    test_stop_port_owner();
 }
 
 /* ================================================================== */

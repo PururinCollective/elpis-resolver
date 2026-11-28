@@ -181,8 +181,8 @@ endif
 OBJ += $(SIMD_OBJ)
 
 # ---- targets ---------------------------------------------------------------
-.PHONY: all static debug asan clean distclean install uninstall test check fmt \
-        licence-tool tls-probe fuzz FORCE
+.PHONY: all static static-check debug asan clean distclean install uninstall \
+        test check fmt licence-tool tls-probe fuzz FORCE
 
 
 all: $(BIN) $(BINCONF) $(BINCONF_BASE)
@@ -303,10 +303,34 @@ $(BIN): $(OBJ) | $(BINDIR)
 # OPT is passed through rather than hardcoded, so a tuned static build works:
 #   make static OPT="-O3 -fno-strict-aliasing -march=znver3 -mtune=znver3"
 STATIC_OPT ?= $(OPT)
-static:
+static: static-check
 	$(MAKE) clean
 	$(MAKE) LDFLAGS="-static" OPT="$(STATIC_OPT)" $(BIN) $(BINCONF) $(BINCONF_BASE)
 	-strip $(BIN)
+
+# Can $(CC) link a static binary here?  It needs libc.a and libm.a, which
+# Debian and Ubuntu install with the compiler but Red Hat's family keeps in a
+# package of its own -- and without them the link failed deep in the build,
+# after 'make clean' had already thrown the old objects away, with "cannot
+# find -lm" (issue #31).  Asked first, it fails at once and says what to
+# install.  contrib/elpis-update.sh asks it too, and builds a dynamically
+# linked binary when the answer is no.
+STATIC_PROBE := $(BINDIR)/.static-probe
+static-check: | $(BINDIR)
+	@if printf 'int main(void) { return 0; }\n' | \
+	    $(CC) -static -x c -o $(STATIC_PROBE) - $(ALL_LDFLAGS) $(LIBS) \
+	        >/dev/null 2>&1; then \
+	    rm -f $(STATIC_PROBE); \
+	else \
+	    rm -f $(STATIC_PROBE); \
+	    echo "$(CC) cannot link a static binary: no static C library (libc.a, libm.a)" >&2; \
+	    echo "  Alma, Rocky 9 and later: dnf --enablerepo=crb install glibc-static" >&2; \
+	    echo "  Alma, Rocky 8:           dnf --enablerepo=powertools install glibc-static" >&2; \
+	    echo "  RHEL: enable CodeReady Builder, then dnf install glibc-static" >&2; \
+	    echo "  Fedora:                  dnf install glibc-static" >&2; \
+	    echo "  or build a dynamically linked binary with plain 'make'" >&2; \
+	    exit 1; \
+	fi
 
 debug:
 	$(MAKE) clean

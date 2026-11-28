@@ -748,11 +748,14 @@ static int check_bind_privilege(const elpis_conf_t *c)
 /*
  * Something else already owns a port we want.
  *
- * The only case handled automatically is systemd-resolved, and only when we
- * are root and the config asked for a privileged port -- the two conditions
- * under which the conflict is both likely and fixable.  Anything else is
- * reported and refused: quietly killing an unrelated daemon is not this
- * program's business.
+ * Two cases are handled automatically, both only as root:
+ *  - systemd-resolved, stopped through systemctl (stop-systemd-resolved);
+ *  - on a host without systemd, whatever holds the port, stopped with
+ *    SIGTERM and then SIGKILL (stop-port-owner).  There is no service
+ *    manager to ask there, and the alternative is elpis refusing to start
+ *    on the port it was told to use.
+ * On a systemd host any other daemon is reported and refused: its unit is
+ * systemd's business, and a process killed under it may well be restarted.
  */
 /*
  * A specific address listed alongside a wildcard on the same port is covered
@@ -955,6 +958,25 @@ static int resolve_port_conflicts(elpis_conf_t *c)
             return ELPIS_ERR;
         }
 
+        if (k.identified && geteuid() == 0 && c->stop_port_owner &&
+            !elpis_systemd_present()) {
+            elpis_warn("%s (pid %ld) is listening on %s/%s, which conflicts "
+                       "with 'listen: %s'", k.name[0] ? k.name : "a process",
+                       k.pid, cb, k.proto[0] ? k.proto : "udp", ab);
+            if (k.cmdline[0])
+                elpis_warn("  command: %s", k.cmdline);
+            /* Same reason as resolved above: left alone, as root, the bind
+             * succeeds and the two split the port's queries at random. */
+            if (elpis_stop_port_owner(&c->listen[i], &k) != ELPIS_OK) {
+                elpis_fatal("could not free %s; refusing to start and share "
+                            "the port", ab);
+                elpis_fatal("  stop it yourself, or move elpis to another "
+                            "port");
+                return ELPIS_ERR;
+            }
+            continue;
+        }
+
         if (!k.identified && resolved_stub_addr(&k.addr) &&
             elpis_resolved_running()) {
             elpis_fatal("systemd-resolved's stub is listening on %s, which "
@@ -975,6 +997,10 @@ static int resolve_port_conflicts(elpis_conf_t *c)
         if (k.cmdline[0])
             elpis_fatal("  command: %s", k.cmdline);
         elpis_fatal("  stop it, or move elpis to another port");
+        if (k.identified && geteuid() == 0 && !c->stop_port_owner &&
+            !elpis_systemd_present())
+            elpis_fatal("  or set 'stop-port-owner: yes' to have elpis "
+                        "stop it");
         return ELPIS_ERR;
     }
     return ELPIS_OK;

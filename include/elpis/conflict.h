@@ -45,6 +45,15 @@ int elpis_systemd_present(void);
  */
 int elpis_stop_systemd_resolved(const elpis_addr_t *a, int stub_is_ours);
 
+/*
+ * On a host without systemd: stop whatever holds a port that collides with
+ * `a` -- SIGTERM, then SIGKILL if it lingers -- and wait for the port to clear.
+ * `k` is what elpis_conflict_find() reported for `a`.  Every holder is
+ * stopped in turn; it fails if one cannot be named or stopped, is init, this
+ * process or its parent, or comes straight back under a supervisor.
+ */
+int elpis_stop_port_owner(const elpis_addr_t *a, const elpis_conflict_t *k);
+
 /* Is a systemd-resolved process running?  Reads /proc/<pid>/comm, which any
  * user may, so it answers where naming a port's owner needs root. */
 int elpis_resolved_running(void);

@@ -290,8 +290,13 @@ main() {
             say "systemd-resolved: not installed" ;;
         *)
             say "systemd-resolved: stopping, disabling and masking it (it was $r_state)"
-            run systemctl disable --now systemd-resolved
+            # Mask before stopping.  systemd 258 and later socket-activate
+            # resolved's varlink interfaces, so between a stop and a mask the
+            # first program to ask it anything starts it again, and a mask
+            # does not stop what is already running.  Masked, it cannot.
+            run systemctl disable systemd-resolved
             run systemctl mask systemd-resolved
+            run systemctl stop systemd-resolved
             resolved_changed=1
             ;;
         esac

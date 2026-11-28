@@ -140,6 +140,7 @@ void elpis_conf_defaults(elpis_conf_t *c)
     elpis_strlcpy(c->edition, "community", sizeof c->edition);
 
     c->stop_systemd_resolved = 1;
+    c->stop_port_owner       = 1;
 
     c->log_level = ELPIS_LOG_INFO;
     c->log_dst   = ELPIS_LOG_DST_STDERR;
@@ -709,6 +710,8 @@ int elpis_conf_parse_line(elpis_conf_t *c, char *line, const char *src,
     if (KEY("daemonize")) return want_bool(&p, key, val, &c->daemonize);
     if (KEY("stop-systemd-resolved"))
         return want_bool(&p, key, val, &c->stop_systemd_resolved);
+    if (KEY("stop-port-owner"))
+        return want_bool(&p, key, val, &c->stop_port_owner);
 
     /* ---- logging ---- */
     if (KEY("log-level")) {

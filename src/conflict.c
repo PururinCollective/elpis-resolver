@@ -1,5 +1,5 @@
 /*
- * conflict.c -- identify (and, for systemd-resolved, clear) a port conflict.
+ * conflict.c -- identify, and where elpis may, clear a port conflict.
  */
 #include "elpis/conflict.h"
 #include "elpis/log.h"
@@ -379,23 +379,23 @@ int elpis_conflict_find(const elpis_addr_t *a, elpis_conflict_t *out)
 
 /* ------------------------------------------------------------------ */
 
-int elpis_stop_systemd_resolved(const elpis_addr_t *a, int stub_is_ours)
-{
 #if defined(__linux__)
+/*
+ * Run 'systemctl stop <unit>' and return its exit status, or -1 when it could
+ * not be run at all.  No shell: nothing here is built from untrusted input,
+ * and exec'ing one would be a needless way to get that wrong.
+ */
+static int systemctl_stop(const char *unit)
+{
     pid_t pid;
     int status = -1;
-    unsigned waited;
-
-    elpis_info("stopping systemd-resolved so the port can be bound cleanly");
 
     pid = fork();
     if (pid < 0) {
         elpis_error("fork: %s", strerror(errno));
-        return ELPIS_ERR;
+        return -1;
     }
     if (pid == 0) {
-        /* No shell: nothing here is built from untrusted input, and exec'ing
-         * one would be a needless way to get that wrong. */
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
@@ -403,18 +403,48 @@ int elpis_stop_systemd_resolved(const elpis_addr_t *a, int stub_is_ours)
             if (devnull > STDERR_FILENO)
                 close(devnull);
         }
-        execlp("systemctl", "systemctl", "stop", "systemd-resolved.service",
-               (char *)NULL);
+        execlp("systemctl", "systemctl", "stop", unit, (char *)NULL);
         _exit(127);
     }
-
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR)
-            break;
+            return -1;
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        elpis_error("'systemctl stop systemd-resolved' failed (status %d)",
-                    WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+#endif
+
+int elpis_stop_systemd_resolved(const elpis_addr_t *a, int stub_is_ours)
+{
+#if defined(__linux__)
+    /*
+     * systemd 258 and later socket-activate resolved's varlink interfaces.
+     * Stopping only the service left these two listening, and the first
+     * program to ask resolved anything -- nss-resolve, networkd, a 'resolvectl'
+     * -- started it again, and it took port 53 back from under us.  Stop them
+     * first, so nothing is left to wake it.  Older systemd has neither unit,
+     * and systemctl says so with exit status 5 (not loaded): nothing to do.
+     */
+    static const char *const sockets[] = {
+        "systemd-resolved-monitor.socket",
+        "systemd-resolved-varlink.socket",
+    };
+    unsigned waited, s;
+    int st;
+
+    elpis_info("stopping systemd-resolved so the port can be bound cleanly");
+
+    for (s = 0; s < sizeof sockets / sizeof sockets[0]; s++) {
+        st = systemctl_stop(sockets[s]);
+        if (st != 0 && st != 5)
+            elpis_warn("'systemctl stop %s' failed (status %d); "
+                       "systemd-resolved may be started again through it",
+                       sockets[s], st);
+    }
+
+    st = systemctl_stop("systemd-resolved.service");
+    if (st != 0) {
+        elpis_error("'systemctl stop systemd-resolved' failed (status %d)", st);
         return ELPIS_ERR;
     }
 
@@ -477,6 +507,186 @@ int elpis_stop_systemd_resolved(const elpis_addr_t *a, int stub_is_ours)
     return ELPIS_OK;
 #else
     (void)a;
+    return ELPIS_ERR;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+
+#if defined(__linux__)
+static void sleep_ms(long ms)
+{
+    struct timespec ts;
+
+    ts.tv_sec  = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+        ;
+}
+
+/*
+ * Is `pid` still running?  A zombie is not: its descriptors, sockets
+ * included, were closed when it exited, and it lingers only until its parent
+ * reaps it -- which, for a daemon whose parent is init, may take a while.
+ */
+static int pid_running(long pid)
+{
+    char path[64], buf[512];
+    const char *rp;
+    ssize_t n;
+    int fd;
+
+    if (kill((pid_t)pid, 0) != 0 && errno == ESRCH)
+        return 0;
+    snprintf(path, sizeof path, "/proc/%ld/stat", pid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    /* "pid (comm) S ...": comm may itself hold ')', so take the last one. */
+    rp = strrchr(buf, ')');
+    if (rp == NULL || rp[1] != ' ')
+        return 1;
+    return rp[2] != 'Z' && rp[2] != 'X';
+}
+
+/* Wait up to `ms` for `pid` to exit.  Returns 1 once it has. */
+static int wait_exit(long pid, long ms)
+{
+    long t;
+
+    for (t = 0; t < ms; t += 100) {
+        if (!pid_running(pid))
+            return 1;
+        sleep_ms(100);
+    }
+    return !pid_running(pid);
+}
+
+/* SIGTERM, a few seconds' grace, then SIGKILL. */
+static int stop_pid(long pid, const char *name)
+{
+    if (kill((pid_t)pid, SIGTERM) != 0) {
+        if (errno == ESRCH)
+            return ELPIS_OK;
+        elpis_error("could not signal %s (pid %ld): %s", name, pid,
+                    strerror(errno));
+        return ELPIS_ERR;
+    }
+    if (wait_exit(pid, 5000))
+        return ELPIS_OK;
+
+    elpis_warn("%s (pid %ld) is still running 5 s after SIGTERM; sending "
+               "SIGKILL", name, pid);
+    if (kill((pid_t)pid, SIGKILL) != 0 && errno != ESRCH) {
+        elpis_error("could not signal %s (pid %ld): %s", name, pid,
+                    strerror(errno));
+        return ELPIS_ERR;
+    }
+    if (wait_exit(pid, 2000))
+        return ELPIS_OK;
+    elpis_error("%s (pid %ld) did not exit even after SIGKILL", name, pid);
+    return ELPIS_ERR;
+}
+#endif /* __linux__ */
+
+int elpis_stop_port_owner(const elpis_addr_t *a, const elpis_conflict_t *k)
+{
+#if defined(__linux__)
+    /*
+     * More than one process can hold the port: a daemon that forks workers
+     * after binding, or two daemons on different addresses that both collide
+     * with a wildcard.  Stop each in turn until the port is clear, up to a
+     * limit no real host reaches.
+     */
+    struct { long pid; char name[64]; } done[8];
+    unsigned ndone = 0, j;
+    elpis_conflict_t c = *k;
+    char cb[80];
+
+    for (;;) {
+        if (!c.found) {
+            /*
+             * Clear.  A supervisor -- an inittab 'respawn' line, runit, s6,
+             * OpenRC's supervise-daemon -- starts what it watches again
+             * within a second or so.  Look once more after that, or elpis
+             * would bind and then share the port with the new copy.
+             */
+            sleep_ms(1500);
+            if (!elpis_conflict_find(a, &c))
+                break;
+            elpis_addr_str(&c.addr, cb, sizeof cb);
+            if (c.identified)
+                elpis_error("%s/%s is held again, by %s (pid %ld): "
+                            "something starts it again as soon as it stops",
+                            cb, c.proto[0] ? c.proto : "udp",
+                            c.name[0] ? c.name : "a process", c.pid);
+            else
+                elpis_error("%s/%s is held again: something starts it again "
+                            "as soon as it stops",
+                            cb, c.proto[0] ? c.proto : "udp");
+            elpis_error("  stop it through whatever supervises it (its init "
+                        "script, sv, s6-svc, rc-service) and disable it there");
+            return ELPIS_ERR;
+        }
+
+        elpis_addr_str(&c.addr, cb, sizeof cb);
+        if (!c.identified) {
+            elpis_error("something still holds %s/%s, and it cannot be named",
+                        cb, c.proto[0] ? c.proto : "udp");
+            return ELPIS_ERR;
+        }
+        /*
+         * Never init, never ourselves, and never whatever started us: that
+         * is a supervisor or a shell, and killing it would take elpis down
+         * with it.
+         */
+        if (c.pid <= 1 || c.pid == (long)getpid() || c.pid == (long)getppid()) {
+            elpis_error("%s (pid %ld) holds %s/%s, and elpis will not stop "
+                        "it", c.name[0] ? c.name : "a process", c.pid, cb,
+                        c.proto[0] ? c.proto : "udp");
+            return ELPIS_ERR;
+        }
+        if (ndone == sizeof done / sizeof done[0]) {
+            elpis_error("stopped %u processes and %s/%s is still held, now by "
+                        "%s (pid %ld); something may be starting it again",
+                        ndone, cb, c.proto[0] ? c.proto : "udp",
+                        c.name[0] ? c.name : "a process", c.pid);
+            return ELPIS_ERR;
+        }
+        done[ndone].pid = c.pid;
+        elpis_strlcpy(done[ndone].name, c.name, sizeof done[ndone].name);
+        ndone++;
+
+        elpis_info("stopping %s (pid %ld) so the port can be bound cleanly",
+                   c.name[0] ? c.name : "the process", c.pid);
+        if (stop_pid(c.pid, c.name[0] ? c.name : "the process") != ELPIS_OK)
+            return ELPIS_ERR;
+        elpis_info("%s (pid %ld) stopped", c.name[0] ? c.name : "the process",
+                   c.pid);
+
+        if (!elpis_conflict_find(a, &c))
+            c.found = 0;
+    }
+
+    for (j = 0; j < ndone; j++) {
+        unsigned d;
+        for (d = 0; d < j && strcmp(done[d].name, done[j].name) != 0; d++)
+            ;
+        if (d < j)
+            continue;                  /* said once per name is enough */
+        elpis_warn("%s will start again with the next boot, or whenever its "
+                   "init script runs; to keep the port, disable it there",
+                   done[j].name[0] ? done[j].name : "the process");
+    }
+    return ELPIS_OK;
+#else
+    (void)a;
+    (void)k;
     return ELPIS_ERR;
 #endif
 }

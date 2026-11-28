@@ -65,8 +65,24 @@ git pull --ff-only
 # Build before stopping anything.  The old binary keeps serving while this
 # runs, and a build that fails leaves it serving -- which is the whole point
 # of not cleaning first.
-say "building${MARCH:+ for $MARCH}"
-make static ${OPT_ARG[@]+"${OPT_ARG[@]}"}
+# A static binary needs the static C library, which Debian and Ubuntu
+# install with the compiler and Red Hat's family does not (issue #31): there
+# 'make static' stopped with "cannot find -lm".  Ask first, and build a
+# dynamically linked binary instead when the answer is no.  Elpis links only
+# libc and libm, so that one runs just as well on this host.
+if make -s static-check >/dev/null 2>&1; then
+    say "building${MARCH:+ for $MARCH}"
+    make static ${OPT_ARG[@]+"${OPT_ARG[@]}"}
+else
+    echo "[!] no static C library here, so building a dynamically linked binary"
+    echo "[!] for a static one: dnf --enablerepo=crb install glibc-static"
+    echo "[!]   (powertools on EL8; CodeReady Builder on RHEL)"
+    say "building${MARCH:+ for $MARCH}, dynamically linked"
+    # Clean first, as 'make static' does: make does not track compiler
+    # flags, so objects from an earlier build would keep their old OPT.
+    make clean
+    make ${OPT_ARG[@]+"${OPT_ARG[@]}"}
+fi
 
 [ -x bin/elpis ] || die "build produced no bin/elpis"
 # make merges new shipped defaults into bin/elpis.conf, and leaves it alone

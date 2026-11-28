@@ -14,6 +14,35 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
+## Unreleased
+
+### Added
+
+**`stop-port-owner:` frees the port on a host without systemd.** On OpenRC,
+runit, s6 or SysV init (Alpine, Void, Devuan, Gentoo), running as root, Elpis
+now stops whatever holds a port a `listen` line asks for: SIGTERM, then
+SIGKILL 5 s later. Before, it named the process and exited. It never stops
+init, itself or its parent, and when a supervisor starts the process straight
+back up it says so and exits rather than share the port. On by default;
+`stop-port-owner: no` restores the old refusal. On a systemd host nothing
+changes: only systemd-resolved is ever stopped there.
+
+### Fixed
+
+**systemd-resolved came back through its varlink sockets.** systemd 258 and
+later socket-activate `systemd-resolved-monitor.socket` and
+`systemd-resolved-varlink.socket`. Elpis stopped only the service, so the
+first program to ask resolved anything started it again and it took port 53
+back. Elpis now stops both sockets first. `contrib/elpis-install.sh
+RESOLVED=replace` now masks resolved before stopping it, for the same reason.
+
+**`elpis-update.sh` failed on Alma and Rocky Linux** with `cannot find -lm`
+([#31](https://github.com/PururinCollective/elpis-resolver/issues/31)). It
+builds with `make static`, which needs the static C library, and Red Hat's
+family keeps that in `glibc-static`, not installed by default. A new `make
+static-check` asks first. `make static` now stops at once and says what to
+install, and `elpis-update.sh` builds a dynamically linked binary instead.
+
 ## 2.6.3 "Paper Locks" — 2026-11-23
 
 A lock made of paper is no lock, and no reason to bar the door either. Two

@@ -249,6 +249,11 @@ typedef struct {
      * Only ever acts on systemd-resolved, and only when running as root.
      */
     uint8_t      stop_systemd_resolved;
+    /*
+     * On a host without systemd, stop whatever else holds a port we were
+     * told to listen on.  Root only.  systemd hosts are left to systemd.
+     */
+    uint8_t      stop_port_owner;
 
     /* --- logging -------------------------------------------------- */
     elpis_loglevel_t log_level;
