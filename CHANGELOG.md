@@ -14,7 +14,18 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
-## Unreleased
+## 2.7.0 "Open Harbour" — 2026-11-29
+
+A harbour is no use if something else is moored at the only berth. Elpis
+asked for port 53 and found it taken: on newer systemd, by a systemd-resolved
+that its own sockets kept waking back up; on hosts without systemd, by
+whatever daemon was there first, which Elpis could only name before giving
+up. Both now clear the way. And `elpis-update.sh` builds again on Alma and
+Rocky Linux.
+
+No config that worked stops working. A host without systemd where Elpis used
+to refuse to start, because another process held its port, now has that
+process stopped instead; `stop-port-owner: no` keeps the refusal.
 
 ### Added
 

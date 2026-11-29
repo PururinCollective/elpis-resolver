@@ -236,8 +236,8 @@ dig +short TXT elpis.sakurako.oomuro @127.0.0.1     # the same
 ```
 
 ```
-elpis.sakurako.oomuro   text = "elpis=2.6.3" "codename=Paper Locks"
-                               "edition=community" "build=v2.6.3"
+elpis.sakurako.oomuro   text = "elpis=2.7.0" "codename=Open Harbour"
+                               "edition=community" "build=v2.7.0"
                                "uptime=3601" "workers=8" "simd=avx2"
                                "dnssec=validating"
 ```
