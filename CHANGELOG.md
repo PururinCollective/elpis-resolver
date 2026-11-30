@@ -14,7 +14,15 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
-## Unreleased
+## 2.7.1 "Key Ring" — 2026-11-30
+
+A key ring is only useful while it holds the keys that fit. When a zone
+changed its locks, Elpis kept trying the keys it had, for up to a day, and
+answered SERVFAIL for names that 1.1.1.1 answered. Now it fetches the new
+keys when a signature asks for one it doesn't have, and keeps its key sets
+fresh in the background.
+
+No config that worked stops working.
 
 ### Fixed
 

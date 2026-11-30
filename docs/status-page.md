@@ -67,14 +67,14 @@ The About window carries the version, the release name, and the commit `make`
 built from:
 
 ```
-version   2.7.0
-release   Open Harbour
-build     v2.7.0
+version   2.7.1
+release   Key Ring
+build     v2.7.1
 ```
 
 | Built from | build reads |
 |---|---|
-| a release tag | `v2.7.0` |
+| a release tag | `v2.7.1` |
 | any other commit | branch and commit, `main@bcc97d252fac` |
 | a tarball, no git | *not a git checkout* |
 
