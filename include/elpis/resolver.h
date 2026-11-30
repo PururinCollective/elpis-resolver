@@ -494,6 +494,10 @@ void elpis_task_fail(elpis_task_t *t, unsigned rcode, int ede);
 /* Spawn a dependent resolution; `cb` runs when it finishes. */
 elpis_task_t *elpis_task_child(elpis_task_t *parent, const elpis_name_t *qname,
                                uint16_t qtype, elpis_task_done_fn cb, void *ctx);
+/* Ask for a DNSKEY or DS set again in the background, because the validator
+ * read it past its TTL.  At most one at a time per set, backing off. */
+void elpis_refresh_material(elpis_worker_t *w, const elpis_name_t *name,
+                            uint16_t type);
 
 /* ---- outbound (outbound.c) ---- */
 int  elpis_out_init(elpis_worker_t *w);

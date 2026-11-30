@@ -3247,6 +3247,253 @@ out:
 
 /* ================================================================== */
 /*
+ * A zone that rolled its ZSK while this cache held its key set from before.
+ * outlook.com. on 2026-11-30: answers signed by 23993, its DNSKEY set cached
+ * as 43591 and 4872 and kept stale, and m.hotmail.com and every safelinks
+ * name were SERVFAIL here while 1.1.1.1 answered them.  roll.test. has a KSK
+ * and, now, a ZSK; the cache has only the KSK, past its TTL.
+ */
+
+/* Wait for the cache's clock to pass `t0`. */
+static void roll_tick(uint32_t t0)
+{
+    while (elpis_now_s() <= t0)
+        poll(NULL, 0, 20);
+    elpis_clock_tick();
+}
+
+static void test_key_roll(void)
+{
+    static elpis_rrset_buf_t top_keys, old_keys, new_keys, ds, ans, soa, nsec;
+    static uint8_t wire[4096];
+    elpis_ctx_t *ctx = (elpis_ctx_t *)elpis_calloc(1, sizeof *ctx);
+    elpis_worker_t *w = (elpis_worker_t *)elpis_calloc(1, sizeof *w);
+    uint8_t sk_top[32], sk_ksk[32], sk_zsk[32], sk_bad[32];
+    uint8_t dsr[4 + 32], zsk[4 + 32], rd[128];
+    const elpis_rrset_buf_t *sets[2];
+    elpis_name_t top, roll, www, plain, wwwp, next;
+    elpis_task_t *t1;
+    char path[] = "/tmp/elpis-ta-XXXXXX";
+    char hex[65];
+    uint16_t top_tag, ksk_tag, zsk_tag, bad_tag;
+    int v1, fd;
+    unsigned i;
+    size_t len, o;
+    FILE *fp;
+
+    section("a zone that rolled its ZSK past a stale key set");
+    CHECK(ctx != NULL && w != NULL, "set up");
+    if (ctx == NULL || w == NULL)
+        goto out;
+
+    elpis_conf_defaults(&ctx->conf);
+    ctx->conf.max_pending = 64;
+    ctx->rcache = elpis_rcache_new(4u << 20, 2);
+    ctx->dcache = elpis_dcache_new(1u << 20, 2);
+    ctx->ta     = elpis_ta_new();
+    w->ctx   = ctx;
+    w->loop  = elpis_loop_new(16);      /* never run, as in the TTL-0 test */
+    w->rrbuf = (elpis_rrset_buf_t *)elpis_malloc(sizeof *w->rrbuf);
+    w->rd1   = (uint8_t *)elpis_malloc(ELPIS_MAX_MSG + 16);
+    w->rd2   = (uint8_t *)elpis_malloc(ELPIS_MAX_MSG + 16);
+    w->txbuf = (uint8_t *)elpis_malloc(ELPIS_MAX_MSG + 16);
+    if (ctx->rcache == NULL || ctx->dcache == NULL || ctx->ta == NULL ||
+        w->loop == NULL || w->rrbuf == NULL || w->rd1 == NULL ||
+        w->rd2 == NULL || w->txbuf == NULL) {
+        CHECK(0, "caches, loop and buffers");
+        goto out;
+    }
+
+    for (i = 0; i < 32; i++) {
+        sk_top[i] = (uint8_t)(0x10 + i);
+        sk_ksk[i] = (uint8_t)(0x40 + i);
+        sk_zsk[i] = (uint8_t)(0x70 + i);
+        sk_bad[i] = (uint8_t)(0xa0 + i);
+    }
+    elpis_name_from_text(&top,   "test.");
+    elpis_name_from_text(&roll,  "roll.test.");
+    elpis_name_from_text(&www,   "www.roll.test.");
+    elpis_name_from_text(&plain, "plain.roll.test.");
+    elpis_name_from_text(&wwwp,  "www.plain.roll.test.");
+    elpis_name_from_text(&next,  "zz.roll.test.");
+
+    top_tag = ttl0_keys(&top_keys, &top, sk_top, 3600);
+    ttl0_ds(dsr, &top, &top_keys, top_tag);
+    for (i = 0; i < 32; i++)
+        snprintf(hex + i * 2, 3, "%02x", dsr[4 + i]);
+    fd = mkstemp(path);
+    CHECK(fd >= 0, "trust anchor file");
+    if (fd < 0)
+        goto out;
+    fp = fdopen(fd, "w");
+    fprintf(fp, "test. 3600 IN DS %u 15 2 %s\n", top_tag, hex);
+    fclose(fp);
+    CHECK(elpis_ta_load_file(ctx->ta, path) == ELPIS_OK, "the anchor loads");
+    unlink(path);
+    elpis_rcache_put_buf(ctx->rcache, &top_keys, ctx->conf.serve_stale, 0);
+
+    /* The KSK alone, as cached before the roll, at TTL 1 so it goes stale. */
+    ksk_tag = ttl0_keys(&old_keys, &roll, sk_ksk, 1);
+    ttl0_ds(dsr, &roll, &old_keys, ksk_tag);
+    elpis_rrset_buf_init(&ds, &roll, ELPIS_T_DS, ELPIS_CLASS_IN, 3600);
+    elpis_rrset_buf_add(&ds, dsr, sizeof dsr);
+    ttl0_sign(&ds, &top, sk_top, top_tag);
+
+    /* The set as published now: the new ZSK (flags 256 sorts first), then
+     * the KSK, signed by the KSK. */
+    elpis_put16(zsk, 256);
+    zsk[2] = 3;
+    zsk[3] = ELPIS_ALG_ED25519;
+    elpis_ed25519_pubkey(sk_zsk, zsk + 4);
+    zsk_tag = elpis_dnskey_tag(zsk, sizeof zsk);
+    elpis_rrset_buf_init(&new_keys, &roll, ELPIS_T_DNSKEY, ELPIS_CLASS_IN,
+                         3600);
+    elpis_rrset_buf_add(&new_keys, zsk, sizeof zsk);
+    elpis_rrset_buf_add(&new_keys, old_keys.data + old_keys.off[0],
+                        old_keys.len[0]);
+    ttl0_sign(&new_keys, &roll, sk_ksk, ksk_tag);
+    {
+        uint8_t bad[4 + 32];
+        elpis_put16(bad, 256);
+        bad[2] = 3;
+        bad[3] = ELPIS_ALG_ED25519;
+        elpis_ed25519_pubkey(sk_bad, bad + 4);
+        bad_tag = elpis_dnskey_tag(bad, sizeof bad);
+    }
+    CHECK(zsk_tag != ksk_tag && bad_tag != ksk_tag && bad_tag != zsk_tag,
+          "three distinct key tags (%u, %u, %u)", ksk_tag, zsk_tag, bad_tag);
+
+    elpis_clock_tick();
+    elpis_rcache_put_buf(ctx->rcache, &ds, ctx->conf.serve_stale, 0);
+    elpis_rcache_put_buf(ctx->rcache, &old_keys, ctx->conf.serve_stale, 0);
+    roll_tick(elpis_cached_now_s());
+
+    /* An answer signed by the new ZSK. */
+    elpis_rrset_buf_init(&ans, &www, ELPIS_T_A, ELPIS_CLASS_IN, 300);
+    rd[0] = 192; rd[1] = 0; rd[2] = 2; rd[3] = 7;
+    elpis_rrset_buf_add(&ans, rd, 4);
+    ttl0_sign(&ans, &roll, sk_zsk, zsk_tag);
+
+    t1 = ttl0_validate(w, &ans, &roll, &v1);
+    CHECK(t1 != NULL && t1->children != NULL &&
+          t1->children->qtype == ELPIS_T_DNSKEY &&
+          elpis_name_eq(&t1->children->qname, &roll),
+          "signed by a key the stale set lacks: the keys are asked for "
+          "again, not called bogus (%d)", v1);
+    CHECK(w->stats.prefetches == 1,
+          "and the stale key set was sent for a refresh as it was read "
+          "(%llu)", (unsigned long long)w->stats.prefetches);
+    sets[0] = &new_keys;
+    len = ttl0_reply(wire, &roll, ELPIS_T_DNSKEY, ELPIS_SEC_ANSWER, sets, 1);
+    CHECK(ttl0_feed(t1, "roll.test.", ELPIS_T_DNSKEY, wire, len),
+          "the DNSKEY lookup is answered with the rolled set");
+    CHECK(v1 == (int)ELPIS_SEC_SECURE,
+          "and the answer is secure (%d)", v1);
+
+    /* A signature by a key the zone never published, on a set just
+     * fetched: forged, and no second lookup for it. */
+    elpis_rrset_buf_init(&ans, &www, ELPIS_T_A, ELPIS_CLASS_IN, 300);
+    elpis_rrset_buf_add(&ans, rd, 4);
+    ttl0_sign(&ans, &roll, sk_bad, bad_tag);
+    t1 = ttl0_validate(w, &ans, &roll, &v1);
+    CHECK(t1 == NULL && v1 == (int)ELPIS_SEC_BOGUS,
+          "an unknown key on a freshly fetched set is bogus at once (%d)", v1);
+
+    /* The same with the stale set back: one more lookup, then bogus. */
+    elpis_clock_tick();
+    elpis_rcache_put_buf(ctx->rcache, &old_keys, ctx->conf.serve_stale, 0);
+    roll_tick(elpis_cached_now_s());
+    t1 = ttl0_validate(w, &ans, &roll, &v1);
+    CHECK(t1 != NULL && t1->children != NULL &&
+          t1->children->qtype == ELPIS_T_DNSKEY,
+          "on a stale set, the keys are asked for once more");
+    CHECK(ttl0_feed(t1, "roll.test.", ELPIS_T_DNSKEY, wire, len) &&
+          v1 == (int)ELPIS_SEC_BOGUS,
+          "and still lacking the key, it is bogus (%d)", v1);
+
+    /*
+     * plain.roll.test. is an unsigned delegation, which roll.test. proves
+     * with an NSEC signed by the new ZSK: protection.outlook.com. in
+     * outlook.com.  Judged on the stale keys, the proof fails and the
+     * unsigned answer below looks stripped.
+     */
+    elpis_clock_tick();
+    elpis_rcache_put_buf(ctx->rcache, &old_keys, ctx->conf.serve_stale, 0);
+    roll_tick(elpis_cached_now_s());
+    elpis_rrset_buf_init(&soa, &roll, ELPIS_T_SOA, ELPIS_CLASS_IN, 3600);
+    {
+        static const uint8_t mname[] = { 2,'n','s',4,'r','o','l','l',
+                                         4,'t','e','s','t',0 };
+        static const uint8_t rname[] = { 5,'a','d','m','i','n',4,'r','o','l',
+                                         'l',4,'t','e','s','t',0 };
+        o = 0;
+        memcpy(rd + o, mname, sizeof mname); o += sizeof mname;
+        memcpy(rd + o, rname, sizeof rname); o += sizeof rname;
+        elpis_put32(rd + o, 1); o += 4;
+        elpis_put32(rd + o, 3600); o += 4;
+        elpis_put32(rd + o, 600); o += 4;
+        elpis_put32(rd + o, 1209600); o += 4;
+        elpis_put32(rd + o, 300); o += 4;
+        elpis_rrset_buf_add(&soa, rd, (uint16_t)o);
+    }
+    ttl0_sign(&soa, &roll, sk_zsk, zsk_tag);
+    elpis_rrset_buf_init(&nsec, &plain, ELPIS_T_NSEC, ELPIS_CLASS_IN, 3600);
+    o = 0;
+    memcpy(rd + o, next.d, next.len); o += next.len;
+    rd[o++] = 0;                        /* window 0: NS, RRSIG, NSEC */
+    rd[o++] = 6;
+    memset(rd + o, 0, 6);
+    rd[o] = 0x20;
+    rd[o + 5] = 0x03;
+    o += 6;
+    elpis_rrset_buf_add(&nsec, rd, (uint16_t)o);
+    ttl0_sign(&nsec, &roll, sk_zsk, zsk_tag);
+    elpis_rrset_buf_init(&ans, &wwwp, ELPIS_T_A, ELPIS_CLASS_IN, 300);
+    rd[0] = 192; rd[1] = 0; rd[2] = 2; rd[3] = 8;
+    elpis_rrset_buf_add(&ans, rd, 4);
+
+    t1 = ttl0_validate(w, &ans, &plain, &v1);
+    CHECK(t1 != NULL && t1->children != NULL &&
+          t1->children->qtype == ELPIS_T_DS,
+          "an unsigned answer below roll.test. waits on the DS of its zone");
+    sets[0] = &soa;
+    sets[1] = &nsec;
+    len = ttl0_reply(wire, &plain, ELPIS_T_DS, ELPIS_SEC_AUTHORITY, sets, 2);
+    CHECK(ttl0_feed(t1, "plain.roll.test.", ELPIS_T_DS, wire, len),
+          "which is denied by an NSEC signed with the new ZSK");
+    CHECK(v1 == -1 && t1->children != NULL &&
+          t1->children->qtype == ELPIS_T_DNSKEY,
+          "the stale keys cannot check it, so they are asked for again (%d)",
+          v1);
+    sets[0] = &new_keys;
+    len = ttl0_reply(wire, &roll, ELPIS_T_DNSKEY, ELPIS_SEC_ANSWER, sets, 1);
+    CHECK(ttl0_feed(t1, "roll.test.", ELPIS_T_DNSKEY, wire, len) &&
+          v1 == (int)ELPIS_SEC_INSECURE,
+          "and with the rolled set the cut is proven: insecure, not "
+          "bogus (%d)", v1);
+
+out:
+    if (w != NULL) {
+        if (w->loop != NULL) {
+            elpis_resolver_fini(w);     /* lookups and refreshes left */
+            elpis_loop_free(w->loop);
+        }
+        elpis_free(w->rrbuf);
+        elpis_free(w->rd1);
+        elpis_free(w->rd2);
+        elpis_free(w->txbuf);
+    }
+    if (ctx != NULL) {
+        elpis_cache_free(ctx->rcache);
+        elpis_cache_free(ctx->dcache);
+        elpis_ta_free(ctx->ta);
+    }
+    elpis_free(ctx);
+    elpis_free(w);
+}
+
+/* ================================================================== */
+/*
  * A nameserver whose own address fails validation.  ns1 and ns2.terradns.org
  * are in a zone whose signatures ran out, and every zone they serve was
  * SERVFAIL, EDE 22, though nothing in those zones was wrong: the lookups of
@@ -7339,6 +7586,7 @@ int main(void)
     test_rrset_why();
     test_sigs_lapsed();
     test_ttl0_material();
+    test_key_roll();
     test_nsaddr_bogus();
     test_reply_fit();
     test_pq_downgrade();

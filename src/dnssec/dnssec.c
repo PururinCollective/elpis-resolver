@@ -1171,6 +1171,11 @@ typedef struct {
  * VAL_FAILED counts them. */
 #define VAL_KEPT 8
 
+/* Zones whose DNSKEY set one validation may fetch again for a key it lacks,
+ * and how long a set must have been cached before that is worth doing. */
+#define VAL_REKEYS     4
+#define VAL_REKEY_AGE 30u
+
 typedef struct {
     int               stage;
     elpis_name_t      signers[VAL_MAX_SIGNERS];
@@ -1216,6 +1221,13 @@ typedef struct {
     /* `keys` holds only the post-quantum keys of its zone, by
      * elpis_dnskey_signers(). */
     unsigned          pq_only : 1;
+    /* A signature named a key its zone's cached DNSKEY set lacks; see
+     * rekey().  want_rekey is raised by verify_for_current(), proof_rekey
+     * by denial_proves(). */
+    unsigned          want_rekey : 1;
+    unsigned          proof_rekey : 1;
+    uint64_t          rekeyed[VAL_REKEYS];   /* inflight_hash() of each */
+    unsigned          nrekeyed;
 
     uint8_t           status[VAL_MAX_SETS];   /* per leading record index */
     /*
@@ -1364,6 +1376,12 @@ static val_fail_t *fail_slot(val_t *v, const elpis_name_t *n, uint16_t type)
  * while a fresh copy was one query away.  Missing, it is fetched again.  A
  * fresh copy whose signatures have run out is still used, and judged bogus
  * as it should be.
+ *
+ * A stale DNSKEY or DS that is used is also asked for again, in the
+ * background (elpis_refresh_material()).  Used and never refreshed, it was
+ * kept for the whole serve-stale day whatever its TTL, and a zone that rolled
+ * its keys in that time was bogus here alone.  A DS denial is filed under the
+ * name's NXDOMAIN marker, so a stale one of those refreshes the DS.
  */
 static int val_cached(elpis_task_t *t, const elpis_name_t *n, uint16_t type,
                       elpis_rrset_buf_t *out)
@@ -1375,8 +1393,14 @@ static int val_cached(elpis_task_t *t, const elpis_name_t *n, uint16_t type,
     if (elpis_rcache_get(t->w->ctx->rcache, n, type, ELPIS_CLASS_IN,
                          elpis_cached_now_s(), c->serve_stale,
                          out) == ELPIS_OK &&
-        !(out->ttl == 0 && elpis_rrset_sigs_lapsed(c, out, elpis_wall_s())))
+        !(out->ttl == 0 && elpis_rrset_sigs_lapsed(c, out, elpis_wall_s()))) {
+        if (out->ttl == 0 && (type == ELPIS_T_DNSKEY || type == ELPIS_T_DS ||
+                              type == ELPIS_T_NXNAME))
+            elpis_refresh_material(t->w, n, type == ELPIS_T_DNSKEY
+                                            ? (uint16_t)ELPIS_T_DNSKEY
+                                            : (uint16_t)ELPIS_T_DS);
         return 1;
+    }
     for (i = 0; v != NULL && i < v->nkept; i++) {
         const elpis_rrset_buf_t *s = v->kept[i]->set;
         if (s->type != type || !elpis_name_eq(&s->name, n))
@@ -1755,6 +1779,124 @@ static void val_done(elpis_task_t *t, elpis_sec_t sec, int ede)
     else if (sec == ELPIS_SEC_BOGUS)
         elpis_stat_inc(&t->w->stats.dnssec_bogus, 1);
     elpis_val_free(t);
+}
+
+/* ------------------------------------------------------------------ */
+/* A key set that is out of date                                       */
+/* ------------------------------------------------------------------ */
+
+/* Does `keys` hold a key of this algorithm and tag? */
+static int keys_have(const elpis_rrset_buf_t *keys, uint8_t alg, uint16_t tag)
+{
+    unsigned j;
+
+    for (j = 0; j < keys->count; j++) {
+        const uint8_t *k = keys->data + keys->off[j];
+        if (keys->len[j] >= 5 && k[3] == alg &&
+            elpis_dnskey_tag(k, keys->len[j]) == tag)
+            return 1;
+    }
+    return 0;
+}
+
+/* Is some signature on `set` by the zone `keys` belongs to, made with a key
+ * that `keys` does not hold? */
+static int sig_key_absent(const elpis_rrset_buf_t *set,
+                          const elpis_rrset_buf_t *keys)
+{
+    unsigned i;
+
+    for (i = 0; i < set->sigcount; i++) {
+        const uint8_t *sig = set->data + set->off[set->count + i];
+        uint16_t siglen = set->len[set->count + i];
+        elpis_name_t signer;
+        size_t used;
+
+        if (siglen < 19 ||
+            elpis_name_parse_nocomp(&signer, sig + 18, siglen - 18u,
+                                    &used) != ELPIS_OK)
+            continue;
+        elpis_name_lower(&signer);
+        if (elpis_name_eq(&signer, &keys->name) &&
+            !keys_have(keys, sig[2], elpis_get16(sig + 16)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Does a DS we can read name a key that `keys` does not hold? */
+static int ds_key_absent(const elpis_rrset_buf_t *ds,
+                         const elpis_rrset_buf_t *keys)
+{
+    unsigned i;
+
+    for (i = 0; i < ds->count; i++) {
+        const uint8_t *d = ds->data + ds->off[i];
+        if (ds->len[i] >= 5 && elpis_digest_supported(d[3]) &&
+            !keys_have(keys, d[2], elpis_get16(d)))
+            return 1;
+    }
+    return 0;
+}
+
+/*
+ * Fetch the DNSKEY set of `keys`' zone again, and walk the chain again from
+ * the anchor, because something signed in that zone names a key the cached
+ * set does not have.
+ *
+ * A zone rolling its ZSK publishes the new key and signs with it later, and
+ * a resolver that cached the key set before the new key went in is left with
+ * signatures by a key it has never seen.  The zone did nothing wrong; the
+ * copy here is simply older than the signatures.  This is what happened to
+ * outlook.com. on 2026-11-30 -- answers signed by 23993, keys cached as
+ * 43591 and 4872 -- and it was SERVFAIL until the old set left the cache,
+ * which serve-stale stretched to a day.  1.1.1.1 had the new set and
+ * answered.  Signatures by an unknown key are judged again on a fresh set
+ * before they are called forged.
+ *
+ * Once per zone per validation, so a forged answer naming an invented key
+ * costs at most one extra lookup per zone.  Not for a set cached less than
+ * VAL_REKEY_AGE seconds ago, or one that came with TTL 0, which is as fresh
+ * as it gets: asking again would fetch the same keys.  What is fetched is
+ * proven against the DS like any other key set; nothing here relaxes a
+ * check, it only makes sure the check is made against current keys.
+ */
+static int rekey_allowed(const val_t *v, const elpis_rrset_buf_t *keys)
+{
+    uint64_t h;
+    unsigned i;
+
+    if (keys->count == 0 || keys->orig_ttl == 0)
+        return 0;
+    if (keys->ttl > 0 && keys->orig_ttl - keys->ttl < VAL_REKEY_AGE)
+        return 0;
+    if (v->nrekeyed >= VAL_REKEYS)
+        return 0;
+    h = inflight_hash(&keys->name, ELPIS_T_DNSKEY);
+    for (i = 0; i < v->nrekeyed; i++)
+        if (v->rekeyed[i] == h)
+            return 0;
+    return 1;
+}
+
+static int rekey(elpis_task_t *t, val_t *v, const elpis_rrset_buf_t *keys)
+{
+    char nb[ELPIS_MAX_NAME * 4];
+
+    if (!rekey_allowed(v, keys))
+        return 0;
+    v->rekeyed[v->nrekeyed++] = inflight_hash(&keys->name, ELPIS_T_DNSKEY);
+    elpis_logf_rl(ELPIS_LOG_INFO, ELPIS_DROP__MAX - 1, __FILE__, __LINE__,
+                  "dnssec: %s DNSKEY cached here lacks a key it signs with; "
+                  "asking for it again",
+                  elpis_name_str(&keys->name, nb, sizeof nb));
+    elpis_rcache_del(t->w->ctx->rcache, &keys->name, ELPIS_T_DNSKEY,
+                     ELPIS_CLASS_IN);
+    v->cur      = v->anchor;
+    v->walk     = v->anchor;
+    v->cut[v->si] = 0;
+    v->stage    = VS_ANCHOR_KEYS;
+    return 1;
 }
 
 /*
@@ -2279,8 +2421,11 @@ static int denial_proves(elpis_task_t *t, val_t *v,
         /* Wall clock, not the cache's monotonic seconds: a signature's
          * validity window is a pair of real dates. */
         if (elpis_rrset_validate(&t->w->ctx->conf, &set, &v->keys,
-                                 elpis_wall_s(), NULL, NULL) != ELPIS_OK)
+                                 elpis_wall_s(), NULL, NULL) != ELPIS_OK) {
+            if (sig_key_absent(&set, &v->keys))
+                v->proof_rekey = 1;     /* see the descent, and rekey() */
             continue;                   /* unverified proves nothing */
+        }
         if (set.len[0] > sizeof pool[0]) continue;
         memcpy(pool[nproof], set.data + set.off[0], set.len[0]);
         owners[nproof]      = owner;
@@ -2512,6 +2657,11 @@ static void verify_for_current(elpis_task_t *t, val_t *v)
             v->status[i] = SS_INSECURE;
             set->sec = (uint8_t)ELPIS_SEC_INSECURE;
             put_verdict(t, i, set);
+        } else if (sig_key_absent(set, &v->keys) &&
+                   rekey_allowed(v, &v->keys)) {
+            /* Signed by a key this copy of the set lacks: left unjudged,
+             * for VS_VERIFY to fetch the keys again (rekey()). */
+            v->want_rekey = 1;
         } else {
             v->status[i] = SS_BOGUS;
             if (t->ede < 0)
@@ -2863,6 +3013,7 @@ static void val_step(elpis_task_t *t)
                  * zone does -- is the expensive part of validating the
                  * unsigned majority of the internet.
                  */
+                v->proof_rekey = 0;
                 if ((scratch->flags & (ELPIS_RRF_NXDOMAIN | ELPIS_RRF_NODATA)) &&
                     denial_proves(t, v, &next, scratch, &v->cur, PROVES_CUT)) {
                     /*
@@ -2903,6 +3054,18 @@ static void val_step(elpis_task_t *t)
                     continue;
                 }
                 /*
+                 * A proof signed by a key the zone's cached set lacks proves
+                 * nothing yet, and walking on would take an unsigned child
+                 * for a signed one stripped (protection.outlook.com., whose
+                 * NSEC in outlook.com. was signed by the key it had just
+                 * rolled to).  Fetch the keys and look again.
+                 */
+                if (v->proof_rekey) {
+                    v->proof_rekey = 0;
+                    if (rekey(t, v, &v->keys))
+                        continue;
+                }
+                /*
                  * A denial kept from a referral that proves nothing here --
                  * a server that trimmed it, a proof that does not verify.
                  * Walking on would take a real cut for an ordinary name and
@@ -2935,6 +3098,9 @@ static void val_step(elpis_task_t *t)
             if (scratch->sec != (uint8_t)ELPIS_SEC_SECURE) {
                 if (elpis_rrset_validate(c, scratch, &v->keys, now, NULL,
                                          &ede) != ELPIS_OK) {
+                    if (sig_key_absent(scratch, &v->keys) &&
+                        rekey(t, v, &v->keys))
+                        continue;
                     if (v->pq_only)
                         note_why_pq(t, v, "", scratch, &v->keys, now);
                     else
@@ -2978,6 +3144,11 @@ static void val_step(elpis_task_t *t)
                     continue;
                 }
                 if (rc != ELPIS_OK) {
+                    /* A KSK roll: the DS names a key this copy lacks. */
+                    if ((ds_key_absent(&ds_hold, scratch) ||
+                         sig_key_absent(scratch, scratch)) &&
+                        rekey(t, v, scratch))
+                        continue;
                     note_why_dnskey(t, v, scratch, &ds_hold, now);
                     val_done(t, ELPIS_SEC_BOGUS, ede);
                     return;
@@ -2997,9 +3168,15 @@ static void val_step(elpis_task_t *t)
             if (reached && v->keys.sec == (uint8_t)ELPIS_SEC_SECURE &&
                 !v->cut[v->si])
                 v->keyed = 1;
-            if (reached)
+            if (reached) {
                 verify_for_current(t, v);
-            else
+                if (v->want_rekey) {
+                    v->want_rekey = 0;
+                    if (rekey(t, v, &v->keys))
+                        continue;
+                    verify_for_current(t, v);   /* judged now, as it is */
+                }
+            } else
                 mark_insecure_for_current(t, v);
             if (v->probe[v->si])
                 classify_unsigned_for_current(t, v, reached);

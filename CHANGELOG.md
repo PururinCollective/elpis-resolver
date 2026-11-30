@@ -14,6 +14,25 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
+## Unreleased
+
+### Fixed
+
+**A zone that rolled its keys was SERVFAIL here until the old keys left the
+cache.** The validator used a DNSKEY or DS set past its TTL for as long as
+serve-stale kept it, a day by default, and never asked for a fresh one. When
+outlook.com. began signing with a new ZSK (23993), the copy here still held
+only 43591 and 4872. So `m.hotmail.com`, `www.outlook.com`,
+`cspv2.core.microsoft` and every `*.safelinks.protection.outlook.com` name
+were logged as `bogus answer ... no key with that tag` and SERVFAIL, while
+1.1.1.1 answered them. Now a stale key set is refreshed in the background as
+it is used. A signature by a key the cached set lacks gets that zone's DNSKEY
+set fetched again, once per zone and only if the copy is at least 30 s old,
+before anything is called bogus. The same applies to a DS that names a key
+the set lacks (a KSK roll), and to an NSEC or NSEC3 proof of an unsigned
+delegation. What is fetched is proven against the DS as before. No check is
+relaxed: a key the zone never published is still bogus.
+
 ## 2.7.0 "Open Harbour" — 2026-11-29
 
 A harbour is no use if something else is moored at the only berth. Elpis

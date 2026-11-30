@@ -3063,47 +3063,100 @@ static uint64_t stale_key(const elpis_task_t *t)
     return k.hash ? k.hash : 1u;
 }
 
-static void stale_refresh(elpis_task_t *t)
+/* A refresh task for the question keyed `k`, or NULL when one is already out
+ * or its slot is still backing off.  The caller fills in the question. */
+static elpis_task_t *stale_refresh_new(elpis_worker_t *w, uint64_t k)
 {
-    elpis_worker_t *w = t->w;
     const elpis_conf_t *c = &w->ctx->conf;
-    uint64_t k = stale_key(t);
     elpis_stale_slot_t *s = &w->stale[k % ELPIS_STALE_SLOTS];
     uint32_t now = elpis_cached_now_s();
     elpis_task_t *r;
 
     /* Refreshes stop at half of max-pending, as in server.c. */
     if (w->ctx->shutdown || w->n_tasks >= c->max_pending / 2u)
-        return;
+        return NULL;
     if (s->key == k) {
         unsigned f = s->fails > 6u ? 6u : s->fails;
         /* A refresh ends by its deadline, so a busy slot older than that
          * lost its ending somehow, and is not waited on. */
         if (s->busy && now - s->at <= c->query_total_ms / 1000u + 1u)
-            return;
+            return NULL;
         if (!s->busy && now - s->at < (1u << f))
-            return;
+            return NULL;
     }
     r = elpis_task_new(w);
     if (r == NULL)
-        return;
+        return NULL;
     if (s->key != k) {
         s->key   = k;
         s->fails = 0;
     }
     s->at   = now;
     s->busy = 1;
-
-    r->qname         = t->orig_qname;
-    r->qtype         = t->orig_qtype;
-    r->qclass        = t->qclass;
     r->prefetch      = 1;
     r->stale_refresh = 1;
+    return r;
+}
+
+static void stale_refresh(elpis_task_t *t)
+{
+    elpis_worker_t *w = t->w;
+    elpis_task_t *r = stale_refresh_new(w, stale_key(t));
+
+    if (r == NULL)
+        return;
+    r->qname  = t->orig_qname;
+    r->qtype  = t->orig_qtype;
+    r->qclass = t->qclass;
     /* The same message-cache entry the client's own answer would have made:
      * its DO and CD bits, and its subnet. */
     r->client_do = t->client_do;
     r->client_cd = t->client_cd;
     r->ecs       = t->ecs;
+    elpis_stat_inc(&w->stats.prefetches, 1);
+    elpis_task_start(r);
+}
+
+/*
+ * The validator read a DNSKEY or DS set past its TTL: ask for it again.
+ *
+ * val_cached() in dnssec.c takes such a set stale, as it should -- a key set
+ * still inside its signatures proves what a fresh copy would -- but nothing
+ * ever asked for a fresh one, so the validator kept the copy it had for the
+ * whole serve-stale window, a day by default, whatever its TTL said.  A zone
+ * that rolled its ZSK in that time was bogus here and nowhere else: on
+ * 2026-11-30, outlook.com. (TTL 3600) signed with 23993 while this cache
+ * still held only 43591 and 4872, and m.hotmail.com, www.outlook.com and
+ * every safelinks name under it were SERVFAIL; 1.1.1.1 answered them.
+ *
+ * The stale set is still used for this validation, and the refresh goes out
+ * beside it, under the same slots and back-off as a client's stale answer,
+ * keyed as the DO question for the set.  What comes back lands in the RRset
+ * cache, where the next validation finds it.
+ */
+void elpis_refresh_material(elpis_worker_t *w, const elpis_name_t *name,
+                            uint16_t type)
+{
+    elpis_mkey_t k;
+    uint8_t folded[ELPIS_MAX_NAME];
+    elpis_task_t *r;
+
+    memcpy(folded, name->d, name->len);
+    elpis_simd_lower(folded, folded, name->len);
+    k.qname    = folded;
+    k.qnamelen = name->len;
+    k.qtype    = type;
+    k.qclass   = ELPIS_CLASS_IN;
+    k.kflags   = ELPIS_MK_DO;
+    elpis_mkey_shared(&k);
+    elpis_mkey_hash(&k);            /* as task_mkey() would for `r` below */
+    r = stale_refresh_new(w, k.hash ? k.hash : 1u);
+    if (r == NULL)
+        return;
+    r->qname     = *name;
+    r->qtype     = type;
+    r->qclass    = ELPIS_CLASS_IN;
+    r->client_do = 1;
     elpis_stat_inc(&w->stats.prefetches, 1);
     elpis_task_start(r);
 }
