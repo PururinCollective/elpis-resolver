@@ -2918,6 +2918,17 @@ static void task_finish(elpis_task_t *t)
     }
 
     /*
+     * In chain order before it is filed or sent, so the message cache replays
+     * it that way too.  A CNAME reply's records for the target are kept as
+     * they came, and the restart adds the links between from the cache, so
+     * the final A sat between the first and second CNAME of every three-link
+     * chain: Android skipped it and found no address (elpis_rrlist_chain_order).
+     * After validation, which reads the records whatever their order.
+     */
+    if (t->ans.n > 1)
+        (void)elpis_rrlist_chain_order(&t->ans, &t->orig_qname);
+
+    /*
      * Only data we actually trust goes into the message cache -- including
      * answers assembled from the RRset cache.  Skipping those would leave a
      * name whose prebuilt response has expired permanently on the slow path,

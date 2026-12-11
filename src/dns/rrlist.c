@@ -2,6 +2,7 @@
  * rrlist.c -- record accumulator.
  */
 #include "elpis/rrlist.h"
+#include "elpis/rdata.h"
 #include "elpis/util.h"
 #include "elpis/simd.h"
 
@@ -130,6 +131,116 @@ uint32_t elpis_rrlist_min_ttl(const elpis_rrlist_t *l, uint32_t dflt)
         if (l->rr[i].ttl < m)
             m = l->rr[i].ttl;
     return m;
+}
+
+/* Is record i owned by exactly `n`?  Owners in the pool are case-folded. */
+static int owned_by(const elpis_rrlist_t *l, unsigned i, const elpis_name_t *n)
+{
+    return l->rr[i].namelen == n->len &&
+           elpis_eq_ci(l->pool + l->rr[i].nameoff, n->d, n->len);
+}
+
+/* A DNAME, or a signature over one: what synthesises the CNAME below it. */
+static int is_dname_rr(const elpis_rrlist_t *l, unsigned i)
+{
+    const uint8_t *rd = l->pool + l->rr[i].rdoff;
+    if (l->rr[i].type == ELPIS_T_DNAME)
+        return 1;
+    return l->rr[i].type == ELPIS_T_RRSIG && l->rr[i].rdlen >= 2 &&
+           (uint16_t)((rd[0] << 8) | rd[1]) == ELPIS_T_DNAME;
+}
+
+/*
+ * The answer is gathered in the order things were learned, not the order of
+ * the chain.  A server that answers a CNAME with the rest of the chain behind
+ * it has every record taken off that reply -- the final A among them -- and
+ * the restart at the target then adds the remaining links from the cache,
+ * leaving the A in the middle:
+ *
+ *   apis.roblox.com            CNAME titanium.roblox.com
+ *   edge-term4-sin2.roblox.com A     128.116.97.3
+ *   titanium.roblox.com        CNAME edge-term4.roblox.com
+ *   edge-term4.roblox.com      CNAME edge-term4-sin2.roblox.com
+ *
+ * Roblox's servers send that chain in order; every Elpis resolver sent it like
+ * this (2.7.1, December 2026).  A stub that reads the chain from the top, as
+ * Android's does, has not reached edge-term4-sin2 when it meets the A, skips
+ * it, and ends with no address: the Roblox app said "Connection Error" on
+ * every Elpis resolver and worked through 1.1.1.1.
+ */
+int elpis_rrlist_chain_order(elpis_rrlist_t *l, const elpis_name_t *qname)
+{
+    uint16_t slot[RRLIST_RR_MAX], order[RRLIST_RR_MAX];
+    uint8_t taken[RRLIST_RR_MAX];
+    elpis_trr_t *tmp;
+    elpis_name_t cur;
+    unsigned na = 0, no = 0, i, k, hop;
+
+    for (i = 0; i < l->n; i++)
+        if (l->rr[i].section == (uint8_t)ELPIS_SEC_ANSWER)
+            slot[na++] = (uint16_t)i;
+    if (na < 2)
+        return ELPIS_OK;
+    memset(taken, 0, na);
+
+    cur = *qname;
+    elpis_name_lower(&cur);
+    /* Each hop places at least one record, so na hops is the most a chain
+     * can take -- and the bound that ends a CNAME loop. */
+    for (hop = 0; hop < na; hop++) {
+        int have_next = 0, placed = 0;
+        elpis_name_t next;
+
+        /* RFC 6672 section 3.4.1: the DNAME, then the CNAME it implies. */
+        for (k = 0; k < na; k++) {
+            elpis_name_t owner;
+            if (taken[k] || !is_dname_rr(l, slot[k]))
+                continue;
+            if (elpis_trr_get_name(l, slot[k], &owner) != ELPIS_OK)
+                continue;
+            elpis_name_lower(&owner);
+            if (!elpis_name_eq(&owner, &cur) &&
+                elpis_name_is_subdomain(&cur, &owner)) {
+                taken[k] = 1;
+                order[no++] = (uint16_t)k;
+            }
+        }
+        for (k = 0; k < na; k++) {
+            unsigned j = slot[k];
+            if (taken[k] || is_dname_rr(l, j) || !owned_by(l, j, &cur))
+                continue;
+            taken[k] = 1;
+            order[no++] = (uint16_t)k;
+            placed = 1;
+            if (l->rr[j].type == ELPIS_T_CNAME && !have_next &&
+                elpis_rdata_target(ELPIS_T_CNAME, l->pool + l->rr[j].rdoff,
+                                   l->rr[j].rdlen, &next) == ELPIS_OK) {
+                elpis_name_lower(&next);
+                have_next = 1;
+            }
+        }
+        if (!placed || !have_next)
+            break;
+        cur = next;
+    }
+    for (k = 0; k < na; k++)
+        if (!taken[k])
+            order[no++] = (uint16_t)k;
+
+    for (k = 0; k < na && order[k] == k; k++)
+        ;
+    if (k == na)
+        return ELPIS_OK;                      /* already in order */
+
+    tmp = (elpis_trr_t *)elpis_malloc(na * sizeof *tmp);
+    if (tmp == NULL)
+        return ELPIS_ENOMEM;
+    for (k = 0; k < na; k++)
+        tmp[k] = l->rr[slot[order[k]]];
+    for (k = 0; k < na; k++)
+        l->rr[slot[k]] = tmp[k];
+    elpis_free(tmp);
+    return ELPIS_OK;
 }
 
 int elpis_trr_get_name(const elpis_rrlist_t *l, unsigned i, elpis_name_t *out)

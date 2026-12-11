@@ -142,6 +142,15 @@ when you learn something that isn't obvious from the code or `CHANGELOG.md`.
 | Once per zone per validation (`VAL_REKEYS` 4), never for a set cached under `VAL_REKEY_AGE` 30 s or one that came with TTL 0 | A forged answer naming an invented key costs at most one lookup per zone. A freshly fetched set would only come back the same. The age uses `orig_ttl - ttl`, which `put_material()` restarts when it re-files a set it has just verified. That can only make a set look younger, never older. |
 | Not tested live against a real roll | `test_key_roll` covers the answer, the denial, the age guard and the refresh. The live run on 5399 was cold, so it had fresh keys anyway, and only shows no regression (the regression list matched 1.1.1.1). |
 
+### CNAME chains out of order (unreleased)
+
+| decision | why |
+|---|---|
+| `elpis_rrlist_chain_order()` in `task_finish()`, before `cache_store_answer()`: a stable reorder of the ANSWER section from `orig_qname` along the CNAMEs, DNAME (and its RRSIG) before the names it covers, the rest after; other sections keep their slots | 2026-12-11, a user's Android phone: Roblox "Connection Error" behind a router using four Elpis DoH servers; it worked with Android's Private DNS set (which provider was not said). All ten instances, plain, DoH and DoT, reordered the chain. Every `*.roblox.com` API name came back CNAME, A, CNAME, CNAME: `RESP_CNAME` keeps the target's records from the reply, and the restart adds the middle links from the cache after them (`add_rrset()` skips the A it already has). Roblox's `nspx*` servers and 1.1.1.1, 8.8.8.8 and 9.9.9.9 all send the chain in order. Android's bionic `getanswer()` (from NetBSD's) skips a record whose owner isn't the name it has reached. That is from the source; the fixed build was not tried on a phone. |
+| Ordered at the end, not by changing what `RESP_CNAME` keeps | That keep is there for provenance and for subnet-tailored copies, which never go into the shared cache (see the `add_rrset()` comment). Dropping it would cost a query per link under ECS. Order is only how the answer is presented, so it is fixed in one place for every path: wire, cache, or a mix. |
+| After validation | The validator gathers records by owner and type, whatever their order. Child tasks (DNSKEY, DS) also pass through it, which is harmless: their records share one owner, and the reorder is stable. |
+| Live check | A scratch instance with `ecs: yes` gave 0/46 Roblox names out of order, cold and cached, over UDP and TCP (every instance in production: 23/46). Signed chains (`www.ietf.org`, `www.isc.org`) still validate with AD. A DNAME was checked only in `test_chain_order`: the live test zone tried was bogus on 1.1.1.1 too. |
+
 ### Older ones
 
 | decision | why |

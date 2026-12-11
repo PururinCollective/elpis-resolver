@@ -7560,6 +7560,126 @@ static void test_weak_rsa_keys(void)
     }
 }
 
+/* Add one record to `l`; rdata of a CNAME/DNAME is the target's wire form. */
+static void co_add(elpis_rrlist_t *l, elpis_section_t sec, const char *owner,
+                   uint16_t type, const char *target)
+{
+    elpis_name_t o, tg;
+    uint8_t rd[ELPIS_MAX_NAME + 2];
+    uint16_t rdlen;
+
+    elpis_name_from_text(&o, owner);
+    elpis_name_lower(&o);
+    if (type == ELPIS_T_CNAME || type == ELPIS_T_DNAME) {
+        elpis_name_from_text(&tg, target);
+        memcpy(rd, tg.d, tg.len);
+        rdlen = tg.len;
+    } else if (type == ELPIS_T_RRSIG) {
+        /* Only the type covered matters here. */
+        uint16_t cov = (uint16_t)atoi(target);
+        memset(rd, 0, 18);
+        rd[0] = (uint8_t)(cov >> 8);
+        rd[1] = (uint8_t)cov;
+        rdlen = 18;
+    } else {
+        rd[0] = 128; rd[1] = 116; rd[2] = 97; rd[3] = 3;
+        rdlen = 4;
+    }
+    elpis_rrlist_add(l, sec, &o, type, ELPIS_CLASS_IN, 60, rd, rdlen);
+}
+
+/* "owner/TYPE" for each record of `sec`, space-separated. */
+static void co_dump(const elpis_rrlist_t *l, elpis_section_t sec,
+                    char *out, size_t sz)
+{
+    unsigned i;
+    size_t o = 0;
+    out[0] = '\0';
+    for (i = 0; i < l->n && o < sz; i++) {
+        elpis_name_t n;
+        char nb[ELPIS_MAX_NAME * 4];
+        if (l->rr[i].section != (uint8_t)sec)
+            continue;
+        elpis_trr_get_name(l, i, &n);
+        elpis_name_to_text(&n, nb, sizeof nb);
+        o += (size_t)snprintf(out + o, sz - o, "%s%s/%s", o ? " " : "", nb,
+                              elpis_type_name(l->rr[i].type));
+    }
+}
+
+static void test_chain_order(void)
+{
+    elpis_rrlist_t l;
+    elpis_name_t q;
+    char got[1024];
+
+    section("chain_order");
+    elpis_rrlist_init(&l);
+
+    /*
+     * What every Elpis resolver sent for apis.roblox.com on 2.7.1: the A from
+     * the first reply, then the links the restart found in the cache.  An
+     * authority record in between must stay where it is.
+     */
+    co_add(&l, ELPIS_SEC_ANSWER, "apis.roblox.com.", ELPIS_T_CNAME,
+           "titanium.roblox.com.");
+    co_add(&l, ELPIS_SEC_ANSWER, "edge-term4-sin2.roblox.com.", ELPIS_T_A, NULL);
+    co_add(&l, ELPIS_SEC_AUTHORITY, "roblox.com.", ELPIS_T_NS, NULL);
+    co_add(&l, ELPIS_SEC_ANSWER, "titanium.roblox.com.", ELPIS_T_CNAME,
+           "edge-term4.roblox.com.");
+    co_add(&l, ELPIS_SEC_ANSWER, "edge-term4.roblox.com.", ELPIS_T_CNAME,
+           "edge-term4-sin2.roblox.com.");
+    elpis_name_from_text(&q, "APIS.Roblox.com.");
+    CHECK(elpis_rrlist_chain_order(&l, &q) == ELPIS_OK, "roblox chain reorders");
+    co_dump(&l, ELPIS_SEC_ANSWER, got, sizeof got);
+    CHECK(strcmp(got, "apis.roblox.com./CNAME titanium.roblox.com./CNAME "
+                      "edge-term4.roblox.com./CNAME "
+                      "edge-term4-sin2.roblox.com./A") == 0,
+          "the A follows the last CNAME: %s", got);
+    CHECK(l.rr[2].section == (uint8_t)ELPIS_SEC_AUTHORITY &&
+          l.rr[2].type == ELPIS_T_NS, "the authority record kept its slot");
+
+    /* Signatures travel with their link; what is off the chain goes last. */
+    elpis_rrlist_clear(&l);
+    co_add(&l, ELPIS_SEC_ANSWER, "b.example.", ELPIS_T_A, NULL);
+    co_add(&l, ELPIS_SEC_ANSWER, "b.example.", ELPIS_T_RRSIG, "1");
+    co_add(&l, ELPIS_SEC_ANSWER, "stray.example.", ELPIS_T_A, NULL);
+    co_add(&l, ELPIS_SEC_ANSWER, "a.example.", ELPIS_T_CNAME, "b.example.");
+    co_add(&l, ELPIS_SEC_ANSWER, "a.example.", ELPIS_T_RRSIG, "5");
+    elpis_name_from_text(&q, "a.example.");
+    elpis_rrlist_chain_order(&l, &q);
+    co_dump(&l, ELPIS_SEC_ANSWER, got, sizeof got);
+    CHECK(strcmp(got, "a.example./CNAME a.example./RRSIG b.example./A "
+                      "b.example./RRSIG stray.example./A") == 0,
+          "signatures stay with their link: %s", got);
+
+    /* RFC 6672: the DNAME and its signature before the CNAME it implies. */
+    elpis_rrlist_clear(&l);
+    co_add(&l, ELPIS_SEC_ANSWER, "www.old.example.", ELPIS_T_CNAME,
+           "www.new.example.");
+    co_add(&l, ELPIS_SEC_ANSWER, "www.new.example.", ELPIS_T_A, NULL);
+    co_add(&l, ELPIS_SEC_ANSWER, "old.example.", ELPIS_T_DNAME, "new.example.");
+    co_add(&l, ELPIS_SEC_ANSWER, "old.example.", ELPIS_T_RRSIG, "39");
+    elpis_name_from_text(&q, "www.old.example.");
+    elpis_rrlist_chain_order(&l, &q);
+    co_dump(&l, ELPIS_SEC_ANSWER, got, sizeof got);
+    CHECK(strcmp(got, "old.example./DNAME old.example./RRSIG "
+                      "www.old.example./CNAME www.new.example./A") == 0,
+          "DNAME first: %s", got);
+
+    /* A loop ends, and an ordered answer is left as it is. */
+    elpis_rrlist_clear(&l);
+    co_add(&l, ELPIS_SEC_ANSWER, "x.example.", ELPIS_T_CNAME, "y.example.");
+    co_add(&l, ELPIS_SEC_ANSWER, "y.example.", ELPIS_T_CNAME, "x.example.");
+    elpis_name_from_text(&q, "x.example.");
+    CHECK(elpis_rrlist_chain_order(&l, &q) == ELPIS_OK, "a CNAME loop ends");
+    co_dump(&l, ELPIS_SEC_ANSWER, got, sizeof got);
+    CHECK(strcmp(got, "x.example./CNAME y.example./CNAME") == 0,
+          "loop left in order: %s", got);
+
+    elpis_rrlist_free(&l);
+}
+
 int main(void)
 {
     elpis_log_init(ELPIS_LOG_DST_STDERR, NULL, ELPIS_LOG_ERROR);
@@ -7617,6 +7737,7 @@ int main(void)
     test_edns_refusal();
     test_pool_refill();
     test_stale_refresh();
+    test_chain_order();
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

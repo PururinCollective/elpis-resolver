@@ -14,6 +14,32 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
+## Unreleased
+
+### Fixed
+
+**A CNAME chain could go out with its address in the middle, and Android
+found no address in it.** When a server answered a CNAME with the rest of
+the chain in the same reply, Elpis kept all of it, then added the remaining
+links from the cache after it. The final record ended up between the first
+and second CNAME:
+
+```
+apis.roblox.com.             CNAME  titanium.roblox.com.
+edge-term4-sin2.roblox.com.  A      128.116.97.3
+titanium.roblox.com.         CNAME  edge-term4.roblox.com.
+edge-term4.roblox.com.       CNAME  edge-term4-sin2.roblox.com.
+```
+
+Every `*.roblox.com` API name has that three-link chain, and every Elpis
+resolver sent it like this, over UDP and TCP and through AdGuard Home's DoH
+and DoT. Roblox's own servers and 1.1.1.1 send it in order. Android reads the
+chain from the top, skips an address whose name it hasn't reached yet, and so
+had none: the Roblox app showed "Connection Error". Now the answer section is
+put in chain order before it is cached or sent. Each link comes with its
+signatures, a DNAME comes before the CNAME it implies, and anything off the
+chain goes last. Validation is unchanged: it runs before the reorder.
+
 ## 2.7.1 "Key Ring" — 2026-11-30
 
 A key ring is only useful while it holds the keys that fit. When a zone

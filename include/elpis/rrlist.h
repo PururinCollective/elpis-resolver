@@ -73,6 +73,14 @@ int  elpis_rrlist_has(const elpis_rrlist_t *l, const elpis_name_t *name,
 /* Smallest TTL across all records, or `dflt` when the list is empty. */
 uint32_t elpis_rrlist_min_ttl(const elpis_rrlist_t *l, uint32_t dflt);
 
+/*
+ * Put the answer section in the order a CNAME chain is read: from `qname`,
+ * each link's records (with their signatures) before the next link's, and a
+ * DNAME before the names it covers.  Records off the chain keep their order
+ * after it; other sections are not moved.  ELPIS_ENOMEM leaves it untouched.
+ */
+int elpis_rrlist_chain_order(elpis_rrlist_t *l, const elpis_name_t *qname);
+
 ELPIS_INLINE const uint8_t *elpis_trr_name(const elpis_rrlist_t *l, unsigned i)
 {
     return l->pool + l->rr[i].nameoff;
