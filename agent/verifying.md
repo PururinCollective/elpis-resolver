@@ -6,7 +6,7 @@ What "done" means here. Run what applies; say what you ran and what you didn't.
 
 ```bash
 make                       # no warnings
-make test                  # all pass (833 at 2.7.1)
+make test                  # all pass (840 at 2.7.2)
 ```
 
 ## 🔬 For anything in C

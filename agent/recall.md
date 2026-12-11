@@ -29,6 +29,7 @@ when you learn something that isn't obvious from the code or `CHANGELOG.md`.
 | 2.6.3 "Paper Locks" | 2026-11-23 | Wildcard NODATA and empty non-terminals are proven, for NSEC and NSEC3 (`tracker.tiny-vps.com` A had been SERVFAIL EDE 12). A zone whose every ZSK is RSA outside 1024–4096 bits is insecure, as on 1.1.1.1, not bogus (`ns1.cbn.net.id`: two 512-bit ZSKs). Tested on a scratch instance against 1.1.1.1, not on the user's resolvers, before the bump. gcc 13.3 and clang 18.1 |
 | 2.7.0 "Open Harbour" | 2026-11-29 | `stop-port-owner:` (default yes) stops whatever holds a listen port on a host without systemd: SIGTERM, then SIGKILL; never init, self or parent; refuses a respawned holder. Stopping resolved stops its monitor and varlink sockets first (systemd 258+ re-activated it through them). `make static-check`, and `elpis-update.sh` builds dynamically without glibc-static (issue #31, Alma/Rocky). Tested in a user+net+mount namespace with `/run/systemd` hidden; the socket stop was not run on a systemd 258 host. gcc 13.3 and clang 18.1 |
 | 2.7.1 "Key Ring" | 2026-11-30 | A signature by a key tag the cached DNSKEY set lacks fetches the zone's set again before calling it bogus, for answers, DS, DNSKEY-vs-DS and unsigned-cut proofs; a stale DNSKEY/DS is refreshed in the background as it is read (outlook.com ZSK roll to 23993: `m.hotmail.com`, safelinks names SERVFAIL on 89.23.82.53). Codename generated at the maintainer's request. Tested with `test_key_roll` and a cold scratch instance against 1.1.1.1; a real roll was not reproduced live, and the user's resolvers were not rebuilt before the bump. gcc 13.3 and clang 18.1 |
+| 2.7.2 "Stepping Stones" | 2026-12-11 | The answer section is put in CNAME-chain order before it is cached or sent (`elpis_rrlist_chain_order()`): a CNAME reply's target records went out ahead of the middle links, and Android found no address in `*.roblox.com` (Roblox "Connection Error" on every instance). Codename generated at the maintainer's request. Tested with `test_chain_order` and a scratch instance with `ecs: yes` (0/46 Roblox names out of order); the user's resolvers were not rebuilt before the bump and the fix was not tried on a phone. gcc 13.3 and clang 18.1 |
 
 ## 🧭 Decisions, and why
 
@@ -142,7 +143,7 @@ when you learn something that isn't obvious from the code or `CHANGELOG.md`.
 | Once per zone per validation (`VAL_REKEYS` 4), never for a set cached under `VAL_REKEY_AGE` 30 s or one that came with TTL 0 | A forged answer naming an invented key costs at most one lookup per zone. A freshly fetched set would only come back the same. The age uses `orig_ttl - ttl`, which `put_material()` restarts when it re-files a set it has just verified. That can only make a set look younger, never older. |
 | Not tested live against a real roll | `test_key_roll` covers the answer, the denial, the age guard and the refresh. The live run on 5399 was cold, so it had fresh keys anyway, and only shows no regression (the regression list matched 1.1.1.1). |
 
-### CNAME chains out of order (unreleased)
+### CNAME chains out of order (2.7.2)
 
 | decision | why |
 |---|---|

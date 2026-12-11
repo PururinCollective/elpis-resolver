@@ -14,7 +14,14 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
-## Unreleased
+## 2.7.2 "Stepping Stones" — 2026-12-11
+
+Stepping stones only get you across when each one is where the last one
+leads. Elpis sent some CNAME chains with the address in the middle,
+ahead of the links that point to it. Android gave up on them, and the
+Roblox app couldn't connect. Now every chain goes out in order.
+
+No config that worked stops working.
 
 ### Fixed
 
