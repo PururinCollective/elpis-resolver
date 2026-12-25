@@ -14,7 +14,17 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
-## Unreleased
+## 2.7.3 "Border Papers" — 2026-12-25
+
+Papers are only good for the country that issued them. Elpis took a DNSSEC
+signature from any signed zone as good for any name, so whoever could alter
+its replies could forge names in zones that weren't theirs. Now a zone's
+signature stops at its own border, and "no such name" and wildcard answers
+have to carry their proof. Updating is recommended for everyone who
+validates, which is the default.
+
+No config that worked stops working, with one exception: an Elpis that
+forwards to an older Elpis. See the note below.
 
 ### Security
 

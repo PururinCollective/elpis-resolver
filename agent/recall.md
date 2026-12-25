@@ -30,6 +30,7 @@ when you learn something that isn't obvious from the code or `CHANGELOG.md`.
 | 2.7.0 "Open Harbour" | 2026-11-29 | `stop-port-owner:` (default yes) stops whatever holds a listen port on a host without systemd: SIGTERM, then SIGKILL; never init, self or parent; refuses a respawned holder. Stopping resolved stops its monitor and varlink sockets first (systemd 258+ re-activated it through them). `make static-check`, and `elpis-update.sh` builds dynamically without glibc-static (issue #31, Alma/Rocky). Tested in a user+net+mount namespace with `/run/systemd` hidden; the socket stop was not run on a systemd 258 host. gcc 13.3 and clang 18.1 |
 | 2.7.1 "Key Ring" | 2026-11-30 | A signature by a key tag the cached DNSKEY set lacks fetches the zone's set again before calling it bogus, for answers, DS, DNSKEY-vs-DS and unsigned-cut proofs; a stale DNSKEY/DS is refreshed in the background as it is read (outlook.com ZSK roll to 23993: `m.hotmail.com`, safelinks names SERVFAIL on 89.23.82.53). Codename generated at the maintainer's request. Tested with `test_key_roll` and a cold scratch instance against 1.1.1.1; a real roll was not reproduced live, and the user's resolvers were not rebuilt before the bump. gcc 13.3 and clang 18.1 |
 | 2.7.2 "Stepping Stones" | 2026-12-11 | The answer section is put in CNAME-chain order before it is cached or sent (`elpis_rrlist_chain_order()`): a CNAME reply's target records went out ahead of the middle links, and Android found no address in `*.roblox.com` (Roblox "Connection Error" on every instance). Codename generated at the maintainer's request. Tested with `test_chain_order` and a scratch instance with `ecs: yes` (0/46 Roblox names out of order); the user's resolvers were not rebuilt before the bump and the fix was not tried on a phone. gcc 13.3 and clang 18.1 |
+| 2.7.3 "Border Papers" | 2026-12-25 | A signature counts only for names in its signer's zone; wildcard answers and denials, at the end of a CNAME too, need proof for the name asked; a denial cached by a `+cd` query is validated before other clients get it. Found while checking whether CVE-2026-11721 affects Elpis (it doesn't, the missing check did). Forwarding to 2.7.2 or older fails for signed wildcard names. Codename picked by the maintainer from three suggestions. Tested on scratch instances against the previous build and 1.1.1.1; the user's resolvers were not rebuilt before the bump. gcc 13.3 and clang 18.1 |
 
 ## 🧭 Decisions, and why
 
@@ -152,7 +153,7 @@ when you learn something that isn't obvious from the code or `CHANGELOG.md`.
 | After validation | The validator gathers records by owner and type, whatever their order. Child tasks (DNSKEY, DS) also pass through it, which is harmless: their records share one owner, and the reorder is stable. |
 | Live check | A scratch instance with `ecs: yes` gave 0/46 Roblox names out of order, cold and cached, over UDP and TCP (every instance in production: 23/46). Signed chains (`www.ietf.org`, `www.isc.org`) still validate with AD. A DNAME was checked only in `test_chain_order`: the live test zone tried was bogus on 1.1.1.1 too. |
 
-### Whose signature, and wildcard proofs (unreleased, 2026-12-25)
+### Whose signature, and wildcard proofs (2.7.3)
 
 | decision | why |
 |---|---|
