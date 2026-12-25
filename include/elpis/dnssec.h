@@ -84,6 +84,29 @@ void elpis_dnssec_thread_done(void);
  * unsigned zone, as RFC 4035 section 5.2 does an unsupported algorithm;
  * ELPIS_EBOGUS otherwise.
  */
+/*
+ * May this RRSIG speak for (owner, type) at all?  Its signer must be the
+ * owner or an ancestor of it, and its Labels field may not reach above the
+ * signer's zone: RFC 4035 section 5.3.1 says the first, and nothing says the
+ * second.  An NSEC or NSEC3 may not be a wildcard expansion either.  Whatever
+ * fails this is no signature of this RRset, whoever's key made it.  `signer`
+ * may be NULL; it is folded.
+ */
+int elpis_rrsig_fits(const elpis_name_t *owner, uint16_t type,
+                     const uint8_t *sig, size_t siglen, elpis_name_t *signer);
+
+/* Do `labels`, from an RRSIG, say that `owner` was expanded from a wildcard?
+ * Not for the wildcard itself: Labels leaves out a leading "*". */
+int elpis_labels_expand(const elpis_name_t *owner, unsigned labels);
+/* The same of an RRset, by any signature on it. */
+int elpis_rrset_expanded(const elpis_rrset_buf_t *set);
+
+/*
+ * `keys` are one zone's, and only signatures naming that zone count.
+ * `wildcard_out`, when not NULL, gets the wildcard the set was expanded from,
+ * or length 0.  An expansion still needs proof that the name itself does not
+ * exist: elpis_nsec_proves_wildcard() and its NSEC3 twin.
+ */
 int elpis_rrset_validate(const elpis_conf_t *conf,
                          const elpis_rrset_buf_t *set,
                          const elpis_rrset_buf_t *keys,
@@ -164,6 +187,12 @@ int elpis_nsec3_proves_insecure_deleg(const elpis_denial_rr_t *rrs, unsigned n,
                                       const elpis_name_t *qname,
                                       const elpis_name_t *zone);
 
+/* That a wildcard whose parent has `labels` labels was right to answer for
+ * `name`: the name does not exist, nor anything closer to it than that
+ * parent (RFC 4035 section 5.3.4). */
+int elpis_nsec_proves_wildcard(const elpis_denial_rr_t *rrs, unsigned n,
+                               const elpis_name_t *name, unsigned labels);
+
 int elpis_nsec_proves_no_ds(const elpis_denial_rr_t *rrs, unsigned n,
                             const elpis_name_t *qname);
 
@@ -189,6 +218,11 @@ int elpis_nsec3_proves_nodata(const elpis_denial_rr_t *rrs, unsigned n,
 int elpis_nsec3_proves_no_ds(const elpis_denial_rr_t *rrs, unsigned n,
                              const elpis_name_t *qname,
                              const elpis_name_t *zone);
+/* As elpis_nsec_proves_wildcard() (RFC 5155 section 8.8).  An iteration count
+ * over the limit below counts as an opt-out proof: insecure, not refused. */
+int elpis_nsec3_proves_wildcard(const elpis_denial_rr_t *rrs, unsigned n,
+                                const elpis_name_t *name, unsigned labels,
+                                const elpis_name_t *zone);
 /* Largest iteration count we are willing to compute (RFC 9276). */
 #define ELPIS_NSEC3_MAX_ITER 100
 

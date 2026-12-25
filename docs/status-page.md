@@ -67,14 +67,14 @@ The About window carries the version, the release name, and the commit `make`
 built from:
 
 ```
-version   2.7.2
-release   Stepping Stones
-build     v2.7.2
+version   2.7.3
+release   Border Papers
+build     v2.7.3
 ```
 
 | Built from | build reads |
 |---|---|
-| a release tag | `v2.7.2` |
+| a release tag | `v2.7.3` |
 | any other commit | branch and commit, `main@bcc97d252fac` |
 | a tarball, no git | *not a git checkout* |
 

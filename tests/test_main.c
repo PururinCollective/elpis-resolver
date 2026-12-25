@@ -7488,6 +7488,853 @@ static void test_wildcard_nodata(void)
 
 }
 
+/* ================================================================== */
+/*
+ * Whose signature it is, and whether a wildcard may answer.
+ *
+ * The signer an RRSIG named chose the keys it was checked with, and nothing
+ * asked whether that zone holds the name.  So child.test. could sign for its
+ * sibling, or, with a Labels count of 1, for *.test. (CVE-2026-11721 in BIND).
+ * And a wildcard's answer was taken for any name under it, with no proof that
+ * the name itself does not exist.
+ */
+static void sz_sign(elpis_rrset_buf_t *set, const char *signed_owner,
+                    unsigned labels, const char *signer, const uint8_t sk[32],
+                    uint16_t tag)
+{
+    uint8_t rd[18 + ELPIS_MAX_NAME + 64], msg[1024];
+    elpis_name_t so, sn;
+    uint32_t now = (uint32_t)elpis_wall_s();
+    size_t n, m;
+
+    elpis_name_from_text(&so, signed_owner);
+    elpis_name_from_text(&sn, signer);
+    elpis_put16(rd, set->type);
+    rd[2] = ELPIS_ALG_ED25519;
+    rd[3] = (uint8_t)labels;
+    elpis_put32(rd + 4, set->ttl);
+    elpis_put32(rd + 8, now + 86400);
+    elpis_put32(rd + 12, now - 86400);
+    elpis_put16(rd + 16, tag);
+    memcpy(rd + 18, sn.d, sn.len);
+    n = 18u + sn.len;
+    memcpy(msg, rd, n);
+    m = n;
+    memcpy(msg + m, so.d, so.len); m += so.len;
+    elpis_put16(msg + m, set->type); m += 2;
+    elpis_put16(msg + m, set->klass); m += 2;
+    elpis_put32(msg + m, set->ttl); m += 4;
+    elpis_put16(msg + m, set->len[0]); m += 2;
+    memcpy(msg + m, set->data + set->off[0], set->len[0]); m += set->len[0];
+    elpis_ed25519_sign(sk, msg, m, rd + n);
+    elpis_rrset_buf_add_sig(set, rd, (uint16_t)(n + 64u));
+}
+
+static void sz_a(elpis_rrset_buf_t *set, const char *owner)
+{
+    static const uint8_t a[4] = { 192, 0, 2, 9 };
+    elpis_name_t o;
+    elpis_name_from_text(&o, owner);
+    elpis_rrset_buf_init(set, &o, ELPIS_T_A, ELPIS_CLASS_IN, 300);
+    elpis_rrset_buf_add(set, a, sizeof a);
+}
+
+static void sz_denial(elpis_rrset_buf_t *set, uint16_t type,
+                      const elpis_denial_rr_t *r)
+{
+    elpis_rrset_buf_init(set, &r->owner, type, ELPIS_CLASS_IN, 300);
+    elpis_rrset_buf_add(set, r->rd, r->rdlen);
+}
+
+/* Validate a reply for (first set's name, its type): `ans` in the answer
+ * section, `auth`, when there is one, in the authority section. */
+static int sz_verdict(elpis_worker_t *w, const elpis_rrset_buf_t *ans,
+                      const elpis_rrset_buf_t *auth, const char *zone)
+{
+    elpis_task_t *t = elpis_task_new(w);
+    const elpis_rrset_buf_t *s;
+    elpis_name_t z;
+    int verdict = -1;
+    unsigned i, k;
+
+    if (t == NULL)
+        return -1;
+    elpis_name_from_text(&z, zone);
+    t->qname = t->orig_qname = ans->name;
+    t->qtype = t->orig_qtype = ans->type;
+    t->state = ELPIS_TS_VALIDATE;
+    t->done_cb  = ttl0_done;
+    t->done_ctx = &verdict;
+    for (k = 0; k < 2; k++) {
+        s = k == 0 ? ans : auth;
+        for (i = 0; s != NULL && i < (unsigned)s->count + s->sigcount; i++) {
+            t->ans.zone_labels = ELPIS_ZONE_STAMP(&z);
+            elpis_rrlist_add(&t->ans, k == 0 ? ELPIS_SEC_ANSWER
+                                             : ELPIS_SEC_AUTHORITY, &s->name,
+                             i < s->count ? s->type : (uint16_t)ELPIS_T_RRSIG,
+                             ELPIS_CLASS_IN, s->ttl, s->data + s->off[i],
+                             s->len[i]);
+        }
+    }
+    if (elpis_val_start(t) != 0)
+        return -3;                      /* waits on a lookup: a test bug */
+    t->state = ELPIS_TS_FINISH;
+    elpis_task_step(t);
+    return verdict;
+}
+
+/* Resolve (name, A) with everything it needs already cached. */
+static int sz_cached(elpis_worker_t *w, const char *name)
+{
+    elpis_task_t *t = elpis_task_new(w);
+    int verdict = -1;
+
+    if (t == NULL)
+        return -1;
+    elpis_name_from_text(&t->qname, name);
+    t->orig_qname = t->qname;
+    t->qtype = t->orig_qtype = ELPIS_T_A;
+    t->qclass = ELPIS_CLASS_IN;
+    t->state = ELPIS_TS_LOOKUP;
+    t->done_cb  = ttl0_done;
+    t->done_ctx = &verdict;
+    elpis_task_step(t);
+    return verdict;
+}
+
+/*
+ * Validate a chain that ends in a denial: the CNAME `link` in the answer
+ * section, `soa` and `proof`, when there are any, in the authority section,
+ * and the task at `target`, where following the CNAME left it.
+ */
+static int sz_denied(elpis_worker_t *w, const elpis_rrset_buf_t *link,
+                     const elpis_rrset_buf_t *soa,
+                     const elpis_rrset_buf_t *proof, const char *target,
+                     unsigned rcode)
+{
+    const elpis_rrset_buf_t *sets[3];
+    elpis_task_t *t = elpis_task_new(w);
+    elpis_name_t zone;
+    int verdict = -1;
+    unsigned i, k;
+
+    if (t == NULL)
+        return -1;
+    sets[0] = link; sets[1] = soa; sets[2] = proof;
+    t->orig_qname = link->name;
+    elpis_name_from_text(&t->qname, target);
+    t->qtype = t->orig_qtype = ELPIS_T_A;
+    t->rcode = (uint8_t)rcode;
+    t->restarts = 1;
+    t->state = ELPIS_TS_VALIDATE;
+    t->done_cb  = ttl0_done;
+    t->done_ctx = &verdict;
+    elpis_name_from_text(&zone, "test.");
+    for (k = 0; k < 3; k++)
+        for (i = 0; sets[k] != NULL &&
+                    i < (unsigned)sets[k]->count + sets[k]->sigcount; i++) {
+            t->ans.zone_labels = ELPIS_ZONE_STAMP(&zone);
+            elpis_rrlist_add(&t->ans, k == 0 ? ELPIS_SEC_ANSWER
+                                             : ELPIS_SEC_AUTHORITY,
+                             &sets[k]->name,
+                             i < sets[k]->count ? sets[k]->type
+                                                : (uint16_t)ELPIS_T_RRSIG,
+                             ELPIS_CLASS_IN, sets[k]->ttl,
+                             sets[k]->data + sets[k]->off[i], sets[k]->len[i]);
+        }
+    if (elpis_val_start(t) != 0)
+        return -3;
+    t->state = ELPIS_TS_FINISH;
+    elpis_task_step(t);
+    return verdict;
+}
+
+/* A signed CNAME, and a signed SOA whose names do not matter. */
+static void sz_cname(elpis_rrset_buf_t *set, const char *owner,
+                     const char *target, const char *signer,
+                     const uint8_t sk[32], uint16_t tag)
+{
+    elpis_name_t o, g;
+    elpis_name_from_text(&o, owner);
+    elpis_name_from_text(&g, target);
+    elpis_rrset_buf_init(set, &o, ELPIS_T_CNAME, ELPIS_CLASS_IN, 300);
+    elpis_rrset_buf_add(set, g.d, g.len);
+    sz_sign(set, owner, o.labels, signer, sk, tag);
+}
+
+static void sz_soa(elpis_rrset_buf_t *set, const char *zone,
+                   const uint8_t sk[32], uint16_t tag)
+{
+    uint8_t rd[2 * ELPIS_MAX_NAME + 20];
+    elpis_name_t z;
+    size_t n;
+    elpis_name_from_text(&z, zone);
+    memcpy(rd, z.d, z.len); n = z.len;
+    memcpy(rd + n, z.d, z.len); n += z.len;
+    memset(rd + n, 0, 20);
+    elpis_put32(rd + n + 16, 300);
+    n += 20;
+    elpis_rrset_buf_init(set, &z, ELPIS_T_SOA, ELPIS_CLASS_IN, 300);
+    elpis_rrset_buf_add(set, rd, (uint16_t)n);
+    sz_sign(set, zone, z.labels, zone, sk, tag);
+}
+
+/* The rcode a client gets for (name, A) from the cache alone: nobody can be
+ * asked, so a miss is SERVFAIL. */
+static int sz_ask(elpis_worker_t *w, const char *name, int cd)
+{
+    elpis_task_t *t = elpis_task_new(w);
+    if (t == NULL)
+        return -1;
+    elpis_name_from_text(&t->qname, name);
+    t->orig_qname = t->qname;
+    t->qtype = t->orig_qtype = ELPIS_T_A;
+    t->qclass = ELPIS_CLASS_IN;
+    t->client_cd = cd ? 1u : 0u;
+    t->state = ELPIS_TS_LOOKUP;
+    t->done_cb = nsaddr_bogus_done;
+    nsaddr_rcode = -1;
+    elpis_task_step(t);
+    return nsaddr_rcode;
+}
+
+/* An authority's denial of (name, A), `soa` and `proof`, arriving for a
+ * client; `link`, when there is one, is the CNAME that led there. */
+static int sz_reply(elpis_worker_t *w, const char *name, int cd,
+                    const elpis_rrset_buf_t *link, const elpis_rrset_buf_t *soa,
+                    const elpis_rrset_buf_t *proof, unsigned rcode)
+{
+    static uint8_t wire[2048];
+    const elpis_rrset_buf_t *sets[2];
+    elpis_task_t *t = elpis_task_new(w);
+    elpis_outq_t q;
+    elpis_msg_t m;
+    size_t len;
+    int drop = 0, verdict = -1;
+    unsigned i;
+
+    if (t == NULL)
+        return -1;
+    elpis_name_from_text(&t->qname, name);
+    t->orig_qname = link != NULL ? link->name : t->qname;
+    t->qtype = t->orig_qtype = ELPIS_T_A;
+    t->qclass = ELPIS_CLASS_IN;
+    t->client_cd = cd ? 1u : 0u;
+    t->deleg.zone = soa->name;
+    t->have_deleg = 1;
+    t->done_cb  = ttl0_done;
+    t->done_ctx = &verdict;
+    if (link != NULL) {
+        t->restarts = 1;
+        for (i = 0; i < (unsigned)link->count + link->sigcount; i++) {
+            t->ans.zone_labels = 2;     /* test. */
+            elpis_rrlist_add(&t->ans, ELPIS_SEC_ANSWER, &link->name,
+                             i < link->count ? link->type
+                                             : (uint16_t)ELPIS_T_RRSIG,
+                             ELPIS_CLASS_IN, link->ttl,
+                             link->data + link->off[i], link->len[i]);
+        }
+    }
+    sets[0] = soa;
+    sets[1] = proof;
+    len = ttl0_reply(wire, &t->qname, ELPIS_T_A, ELPIS_SEC_AUTHORITY, sets,
+                     proof != NULL ? 2 : 1);
+    wire[3] |= (uint8_t)rcode;
+    if (elpis_msg_parse(&m, wire, len, ELPIS_PARSE_RESPONSE, &drop) != ELPIS_OK)
+        return -4;
+    memset(&q, 0, sizeof q);
+    elpis_addr_parse(&q.server, "192.0.2.53", 53);
+    elpis_resolver_on_response(t, &q, &m);
+    return verdict;
+}
+
+static void test_signer_zone(void)
+{
+    static const uint16_t t_a[] = { ELPIS_T_A, ELPIS_T_RRSIG, ELPIS_T_NSEC };
+    static elpis_rrset_buf_t top_keys, keys, ds, set, proof, got;
+    elpis_ctx_t *ctx = (elpis_ctx_t *)elpis_calloc(1, sizeof *ctx);
+    elpis_worker_t *w = (elpis_worker_t *)elpis_calloc(1, sizeof *w);
+    uint8_t sk_top[32], sk_low[32], dsr[4 + 32], rd[128], hex[65];
+    elpis_name_t top, low, nm, zone;
+    elpis_denial_rr_t r;
+    char path[] = "/tmp/elpis-ta-XXXXXX";
+    uint16_t top_tag, tag;
+    uint32_t now = elpis_cached_now_s();
+    int fd, v;
+    unsigned i, k;
+    FILE *fp;
+    const int secure = (int)ELPIS_SEC_SECURE, bogus = (int)ELPIS_SEC_BOGUS;
+    const int insecure = (int)ELPIS_SEC_INSECURE;
+
+    section("whose signature, and which wildcard");
+    CHECK(ctx != NULL && w != NULL, "set up");
+    if (ctx == NULL || w == NULL)
+        goto out;
+    elpis_conf_defaults(&ctx->conf);
+    ctx->conf.max_pending = 64;
+    ctx->rcache = elpis_rcache_new(4u << 20, 2);
+    ctx->dcache = elpis_dcache_new(1u << 20, 2);
+    ctx->infra  = elpis_infra_new(1u << 20, 2);
+    ctx->ta     = elpis_ta_new();
+    w->ctx   = ctx;
+    w->loop  = elpis_loop_new(16);      /* never run */
+    w->rrbuf = (elpis_rrset_buf_t *)elpis_malloc(sizeof *w->rrbuf);
+    w->rd1   = (uint8_t *)elpis_malloc(ELPIS_MAX_MSG + 16);
+    w->rd2   = (uint8_t *)elpis_malloc(ELPIS_MAX_MSG + 16);
+    w->txbuf = (uint8_t *)elpis_malloc(ELPIS_MAX_MSG + 16);
+    if (ctx->rcache == NULL || ctx->dcache == NULL || ctx->ta == NULL ||
+        w->loop == NULL || w->rrbuf == NULL || w->rd1 == NULL ||
+        w->rd2 == NULL || w->txbuf == NULL) {
+        CHECK(0, "caches, loop and buffers");
+        goto out;
+    }
+
+    /* test. is the anchor and child.test. is signed below it. */
+    for (i = 0; i < 32; i++) {
+        sk_top[i] = (uint8_t)(0x11 + i);
+        sk_low[i] = (uint8_t)(0x91 + i);
+    }
+    elpis_name_from_text(&top, "test.");
+    elpis_name_from_text(&low, "child.test.");
+    top_tag = ttl0_keys(&top_keys, &top, sk_top, 3600);
+    ttl0_ds(dsr, &top, &top_keys, top_tag);
+    for (i = 0; i < 32; i++)
+        snprintf((char *)hex + i * 2, 3, "%02x", dsr[4 + i]);
+    fd = mkstemp(path);
+    CHECK(fd >= 0, "trust anchor file");
+    if (fd < 0)
+        goto out;
+    fp = fdopen(fd, "w");
+    fprintf(fp, "test. 3600 IN DS %u 15 2 %s\n", top_tag, (char *)hex);
+    fclose(fp);
+    CHECK(elpis_ta_load_file(ctx->ta, path) == ELPIS_OK, "the anchor loads");
+    unlink(path);
+    elpis_rcache_put_buf(ctx->rcache, &top_keys, 0, 0);
+    tag = ttl0_keys(&keys, &low, sk_low, 3600);
+    ttl0_ds(dsr, &low, &keys, tag);
+    elpis_rrset_buf_init(&ds, &low, ELPIS_T_DS, ELPIS_CLASS_IN, 3600);
+    elpis_rrset_buf_add(&ds, dsr, sizeof dsr);
+    ttl0_sign(&ds, &top, sk_top, top_tag);
+    elpis_rcache_put_buf(ctx->rcache, &ds, 0, 0);
+    elpis_rcache_put_buf(ctx->rcache, &keys, 0, 0);
+    /* None of these is a zone cut: denials that prove no delegation. */
+    for (k = 0; k < 3; k++) {
+        static const char *const nocut[] = { "victim.test.", "www.child.test.",
+                                             "*.child.test." };
+        elpis_name_from_text(&nm, nocut[k]);
+        elpis_rrset_buf_init(&set, &nm, ELPIS_T_DS, ELPIS_CLASS_IN, 3600);
+        set.flags = ELPIS_RRF_NODATA;
+        elpis_rrset_buf_add(&set, (const uint8_t *)"", 1);
+        elpis_rcache_put_buf(ctx->rcache, &set, 0, 0);
+    }
+
+    sz_a(&set, "www.child.test.");
+    sz_sign(&set, "www.child.test.", 3, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "child.test.");
+    CHECK(v == secure, "a zone's signature over its own name (%d)", v);
+
+    sz_a(&set, "victim.test.");
+    sz_sign(&set, "victim.test.", 2, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "test.");
+    CHECK(v == bogus, "a sibling's name signed by child.test. (%d)", v);
+    CHECK(elpis_rcache_get(ctx->rcache, &set.name, ELPIS_T_A, ELPIS_CLASS_IN,
+                           now, 0, &got) == ELPIS_ENOTFOUND,
+          "and it is not left in the cache");
+
+    sz_a(&set, "www.child.test.");
+    sz_sign(&set, "*.test.", 1, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "child.test.");
+    CHECK(v == bogus, "Labels above the signer's zone, *.test. (%d)", v);
+
+    /* No such zone as www.child.test., so no keys to call it forged with. */
+    sz_a(&set, "www.child.test.");
+    sz_sign(&set, "www.child.test.", 3, "www.child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "child.test.");
+    CHECK(v == bogus, "a signer that is no zone is not merely insecure (%d)", v);
+
+    /* A junk signature beside the real one changes nothing. */
+    sz_a(&set, "www.child.test.");
+    sz_sign(&set, "www.child.test.", 3, "elsewhere.test.", sk_top, 1);
+    sz_sign(&set, "www.child.test.", 3, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "child.test.");
+    CHECK(v == secure, "a foreign signature first, then the zone's (%d)", v);
+
+    /* *.child.test. answering a.child.test., with and without proof. */
+    sz_a(&set, "a.child.test.");
+    sz_sign(&set, "*.child.test.", 2, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "child.test.");
+    CHECK(v == bogus, "a wildcard's answer with no proof (%d)", v);
+    t_nsec(&r, rd, "*.child.test.", "www.child.test.", t_a, 3);
+    sz_denial(&proof, ELPIS_T_NSEC, &r);
+    v = sz_verdict(w, &set, &proof, "child.test.");
+    CHECK(v == bogus, "nor does an unsigned NSEC prove it (%d)", v);
+    sz_sign(&proof, "*.child.test.", 2, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, &proof, "child.test.");
+    CHECK(v == secure, "with the NSEC covering the name it is secure (%d)", v);
+
+    /* The same NSEC, over a name that does exist: the replay. */
+    sz_a(&set, "www.child.test.");
+    sz_sign(&set, "*.child.test.", 2, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, &proof, "child.test.");
+    CHECK(v == bogus, "a wildcard replayed over an existing name (%d)", v);
+
+    /* The wildcard asked for by its own name needs no proof. */
+    sz_a(&set, "*.child.test.");
+    sz_sign(&set, "*.child.test.", 2, "child.test.", sk_low, tag);
+    v = sz_verdict(w, &set, NULL, "child.test.");
+    CHECK(v == secure, "*.child.test. itself (%d)", v);
+
+    /* The wildcard's NSEC, moved to a name it is not at. */
+    t_nsec(&r, rd, "www.child.test.", "zz.child.test.", t_a, 3);
+    sz_denial(&proof, ELPIS_T_NSEC, &r);
+    sz_sign(&proof, "*.child.test.", 2, "child.test.", sk_low, tag);
+    CHECK(elpis_rrset_validate(&ctx->conf, &proof, &keys, elpis_wall_s(),
+                               NULL, NULL) == ELPIS_EBOGUS,
+          "an NSEC is never a wildcard expansion");
+
+    /* NSEC3: a span around the next closer name, plain and opt-out. */
+    {
+        uint8_t h[32], lo[20], hi[20];
+        size_t l;
+        elpis_name_from_text(&zone, "child.test.");
+        elpis_name_from_text(&nm, "b.child.test.");
+        (void)elpis_nsec3_hash(&nm, NULL, 0, 0, 1, h, &l);
+        memcpy(lo, h, 20);
+        memcpy(hi, h, 20);
+        for (k = 20; k-- > 0;) { if (lo[k]-- != 0) break; }
+        for (k = 20; k-- > 0;) { if (++hi[k] != 0) break; }
+        t_nsec3(&r, rd, lo, hi, "child.test.", t_a, 2);
+        elpis_name_from_text(&nm, "x.b.child.test.");
+        CHECK(elpis_nsec3_proves_wildcard(&r, 1, &nm, 2, &zone) == 1,
+              "NSEC3: the next closer name is covered");
+        CHECK(elpis_nsec3_proves_wildcard(&r, 1, &nm, 3, &zone) == 0,
+              "NSEC3: but not for a wildcard one label down");
+        rd[1] = ELPIS_NSEC3_OPTOUT;
+        CHECK(elpis_nsec3_proves_wildcard(&r, 1, &nm, 2, &zone) ==
+              ELPIS_NSEC3_OPTOUT_PROOF, "NSEC3: opt-out, so no AD");
+        rd[1] = 0;
+        elpis_put16(rd + 2, ELPIS_NSEC3_MAX_ITER + 1);
+        CHECK(elpis_nsec3_proves_wildcard(&r, 1, &nm, 2, &zone) ==
+              ELPIS_NSEC3_OPTOUT_PROOF,
+              "NSEC3: too many iterations is insecure, not refused");
+    }
+    /* And an NSEC with something closer to the name. */
+    t_nsec(&r, rd, "a.child.test.", "x.b.child.test.", t_a, 3);
+    elpis_name_from_text(&nm, "b.child.test.");
+    CHECK(elpis_nsec_proves_wildcard(&r, 1, &nm, 2) == 0,
+          "NSEC: an empty non-terminal exists, no wildcard answers it");
+
+    /*
+     * From the cache.  The link is a wildcard's, judged when its proof was at
+     * hand; the target has no verdict, so the chain is validated again
+     * without that proof.  outlook.com's SERVFAILs were of this kind: a
+     * right answer refused for what this side had lost.
+     */
+    sz_a(&got, "real.child.test.");
+    sz_sign(&got, "real.child.test.", 3, "child.test.", sk_low, tag);
+    elpis_rcache_put_buf(ctx->rcache, &got, 0, 0);
+    for (k = 0; k < 2; k++) {
+        const char *alias = k ? "o.child.test." : "s.child.test.";
+        elpis_name_from_text(&nm, alias);
+        elpis_rrset_buf_init(&set, &nm, ELPIS_T_CNAME, ELPIS_CLASS_IN, 300);
+        elpis_rrset_buf_add(&set, got.name.d, got.name.len);
+        sz_sign(&set, "*.child.test.", 2, "child.test.", sk_low, tag);
+        set.sec = (uint8_t)(k ? ELPIS_SEC_INSECURE : ELPIS_SEC_SECURE);
+        elpis_rcache_put_buf(ctx->rcache, &set, 0, 0);
+        got.sec = (uint8_t)ELPIS_SEC_UNCHECKED;
+        elpis_rcache_put_buf(ctx->rcache, &got, 0, 0);
+        v = sz_cached(w, alias);
+        CHECK(v == (k ? insecure : secure),
+              "a cached wildcard CNAME keeps its verdict: %s (%d)",
+              k ? "insecure" : "secure", v);
+    }
+
+    /*
+     * A CNAME whose target does not exist.  The CNAME in the answer section
+     * used to end the check: any genuine NSEC of the zone, or none, made the
+     * target absent, with AD.
+     */
+    section("a denial at the end of a CNAME");
+    {
+        static elpis_rrset_buf_t link, soa, far, mark;
+        static const uint16_t t_apex[] = { ELPIS_T_SOA, ELPIS_T_NS,
+                                           ELPIS_T_RRSIG, ELPIS_T_NSEC };
+        static const uint16_t t_cut[] = { ELPIS_T_NS, ELPIS_T_RRSIG,
+                                          ELPIS_T_NSEC };
+        static const uint16_t t_txt[] = { ELPIS_T_TXT, ELPIS_T_RRSIG,
+                                          ELPIS_T_NSEC };
+        static const char *const nocut[] = { "gone.child.test.", "gone.test.",
+                                             "real.child.test." };
+        static uint8_t wire[2048];
+        const elpis_rrset_buf_t *sets[1];
+        elpis_task_t *t;
+        elpis_outq_t q;
+        elpis_msg_t m;
+        size_t len;
+        int drop = 0;
+
+        for (k = 0; k < 3; k++) {
+            elpis_name_from_text(&nm, nocut[k]);
+            elpis_rrset_buf_init(&set, &nm, ELPIS_T_DS, ELPIS_CLASS_IN, 3600);
+            set.flags = ELPIS_RRF_NODATA;
+            elpis_rrset_buf_add(&set, (const uint8_t *)"", 1);
+            elpis_rcache_put_buf(ctx->rcache, &set, 0, 0);
+        }
+        sz_cname(&link, "al.child.test.", "gone.child.test.", "child.test.",
+                 sk_low, tag);
+        sz_soa(&soa, "child.test.", sk_low, tag);
+
+        /* One NSEC over both gone.child.test. and *.child.test. */
+        t_nsec(&r, rd, "child.test.", "real.child.test.", t_apex, 4);
+        sz_denial(&proof, ELPIS_T_NSEC, &r);
+        sz_sign(&proof, "child.test.", 2, "child.test.", sk_low, tag);
+        v = sz_denied(w, &link, &soa, &proof, "gone.child.test.",
+                      ELPIS_RC_NXDOMAIN);
+        CHECK(v == secure, "the target is proven not to exist (%d)", v);
+        v = sz_denied(w, &link, &soa, &proof, "real.child.test.",
+                      ELPIS_RC_NXDOMAIN);
+        CHECK(v == bogus, "the same proof for a target that does (%d)", v);
+        v = sz_denied(w, &link, &soa, &proof, "gone.child.test.",
+                      ELPIS_RC_NOERROR);
+        CHECK(v == bogus, "nor does it show an existing name lacks A (%d)", v);
+
+        t_nsec(&r, rd, "real.child.test.", "zz.child.test.", t_a, 3);
+        sz_denial(&far, ELPIS_T_NSEC, &r);
+        sz_sign(&far, "real.child.test.", 3, "child.test.", sk_low, tag);
+        v = sz_denied(w, &link, &soa, &far, "gone.child.test.",
+                      ELPIS_RC_NXDOMAIN);
+        CHECK(v == bogus, "a genuine NSEC from elsewhere in the zone (%d)", v);
+        v = sz_denied(w, &link, &soa, &far, "real.child.test.",
+                      ELPIS_RC_NOERROR);
+        CHECK(v == bogus, "no A at a target whose NSEC lists A (%d)", v);
+        t_nsec(&r, rd, "real.child.test.", "zz.child.test.", t_txt, 3);
+        sz_denial(&far, ELPIS_T_NSEC, &r);
+        sz_sign(&far, "real.child.test.", 3, "child.test.", sk_low, tag);
+        v = sz_denied(w, &link, &soa, &far, "real.child.test.",
+                      ELPIS_RC_NOERROR);
+        CHECK(v == secure, "no A at a target whose NSEC has only TXT (%d)", v);
+
+        v = sz_denied(w, &link, &soa, NULL, "gone.child.test.",
+                      ELPIS_RC_NXDOMAIN);
+        CHECK(v == bogus, "an SOA and no proof (%d)", v);
+        v = sz_denied(w, &link, NULL, NULL, "gone.child.test.",
+                      ELPIS_RC_NXDOMAIN);
+        CHECK(v == bogus, "nothing but the rcode (%d)", v);
+
+        /* The target is in another zone, which denies it with NSEC3: the
+         * proof is read in that zone, not in the CNAME's. */
+        {
+            uint8_t h[32], hw[32], hz[32], next[20], b[3][128];
+            elpis_rrset_buf_t *n3 = &far;
+            elpis_denial_rr_t x[3];
+            elpis_task_t *u;
+            size_t l;
+            int vv = -1;
+            unsigned j;
+
+            sz_cname(&link, "up.child.test.", "gone.test.", "child.test.",
+                     sk_low, tag);
+            sz_soa(&soa, "test.", sk_top, top_tag);
+            elpis_name_from_text(&nm, "gone.test.");
+            (void)elpis_nsec3_hash(&nm, NULL, 0, 0, 1, h, &l);
+            elpis_name_from_text(&nm, "*.test.");
+            (void)elpis_nsec3_hash(&nm, NULL, 0, 0, 1, hw, &l);
+            (void)elpis_nsec3_hash(&top, NULL, 0, 0, 1, hz, &l);
+            u = elpis_task_new(w);
+            u->orig_qname = link.name;
+            elpis_name_from_text(&u->qname, "gone.test.");
+            u->qtype = u->orig_qtype = ELPIS_T_A;
+            u->rcode = ELPIS_RC_NXDOMAIN;
+            u->restarts = 1;
+            u->done_cb = ttl0_done;
+            u->done_ctx = &vv;
+            for (k = 0; k < 5; k++) {
+                const elpis_rrset_buf_t *s = k == 0 ? &link : k == 1 ? &soa : n3;
+                if (k >= 2) {
+                    const uint8_t *at = k == 2 ? hz : k == 3 ? h : hw;
+                    uint8_t from[20];
+                    memcpy(from, at, 20);
+                    memcpy(next, at, 20);
+                    for (j = 20; j-- > 0;) { if (++next[j] != 0) break; }
+                    if (k != 2)
+                        for (j = 20; j-- > 0;) { if (from[j]-- != 0) break; }
+                    t_nsec3(&x[k - 2], b[k - 2], from, next, "test.",
+                            k == 2 ? t_apex : t_a, 2);
+                    sz_denial(n3, ELPIS_T_NSEC3, &x[k - 2]);
+                    ttl0_sign(n3, &top, sk_top, top_tag);
+                }
+                for (i = 0; i < (unsigned)s->count + s->sigcount; i++) {
+                    u->ans.zone_labels = ELPIS_ZONE_STAMP(&top);
+                    elpis_rrlist_add(&u->ans, k == 0 ? ELPIS_SEC_ANSWER
+                                                     : ELPIS_SEC_AUTHORITY,
+                                     &s->name, i < s->count ? s->type
+                                         : (uint16_t)ELPIS_T_RRSIG,
+                                     ELPIS_CLASS_IN, s->ttl,
+                                     s->data + s->off[i], s->len[i]);
+                }
+            }
+            CHECK(elpis_val_start(u) == 0, "nothing left to look up");
+            u->state = ELPIS_TS_FINISH;
+            elpis_task_step(u);
+            CHECK(vv == secure, "NSEC3 from the target's own zone (%d)", vv);
+        }
+
+        /* Into an unsigned zone that sends no SOA: nothing to prove there. */
+        t_nsec(&r, rd, "plain.test.", "zz.test.", t_cut, 3);
+        sz_denial(&far, ELPIS_T_NSEC, &r);
+        ttl0_sign(&far, &top, sk_top, top_tag);
+        elpis_rrset_buf_init(&mark, &r.owner, ELPIS_T_DS, ELPIS_CLASS_IN, 3600);
+        mark.flags = ELPIS_RRF_NODATA;
+        elpis_rrset_buf_add(&mark, (const uint8_t *)"", 1);
+        denial_item(&mark, &r.owner, ELPIS_T_NSEC, r.rd, r.rdlen);
+        denial_item(&mark, &r.owner, ELPIS_T_RRSIG, far.data + far.off[1],
+                    far.len[1]);
+        elpis_rcache_put_buf(ctx->rcache, &mark, 0, 0);
+        sz_cname(&link, "out.child.test.", "www.plain.test.", "child.test.",
+                 sk_low, tag);
+        v = sz_denied(w, &link, NULL, NULL, "www.plain.test.",
+                      ELPIS_RC_NXDOMAIN);
+        CHECK(v == insecure, "a bare NXDOMAIN from an unsigned zone (%d)", v);
+
+        /* RFC 6840 section 4.1: the parent's record at a cut covers names in
+         * the child, and says nothing about them. */
+        t_nsec(&r, rd, "cut.test.", "zz.test.", t_cut, 3);
+        elpis_name_from_text(&nm, "www.cut.test.");
+        CHECK(elpis_nsec_proves_nxdomain(&r, 1, &nm) == 0,
+              "NSEC: the parent's side of a cut denies nothing below it");
+        {
+            uint8_t h[32], b[2][128], lo[20], hi[20];
+            elpis_denial_rr_t x[2];
+            elpis_name_t cut;
+            size_t l;
+            elpis_name_from_text(&cut, "cut.test.");
+            (void)elpis_nsec3_hash(&cut, NULL, 0, 0, 1, h, &l);
+            memset(lo, 0x00, 20);
+            memset(hi, 0xff, 20);
+            /* A match at the cut, and a span over every hash there is. */
+            t_nsec3(&x[0], b[0], h, hi, "test.", t_cut, 2);
+            t_nsec3(&x[1], b[1], lo, hi, "test.", t_a, 2);
+            CHECK(elpis_nsec3_proves_nxdomain(x, 2, &nm, &top) == 0,
+                  "NSEC3: nor does its NSEC3");
+            t_nsec3(&x[0], b[0], h, hi, "test.", t_a, 2);
+            CHECK(elpis_nsec3_proves_nxdomain(x, 2, &nm, &top) == 1,
+                  "though at an ordinary name it does");
+        }
+        elpis_name_from_text(&nm, "dd.test.");
+        CHECK(elpis_nsec_covers(&r, &nm) == 1, "but still the names beside it");
+
+        /*
+         * The rcode is not signed.  NXDOMAIN on the reply that brought the
+         * CNAME is not taken as the target's: the target is looked up.
+         */
+        sz_a(&got, "real.child.test.");
+        sz_sign(&got, "real.child.test.", 3, "child.test.", sk_low, tag);
+        got.sec = (uint8_t)ELPIS_SEC_SECURE;
+        elpis_rcache_put_buf(ctx->rcache, &got, 0, 0);
+        sz_cname(&link, "rc.child.test.", "real.child.test.", "child.test.",
+                 sk_low, tag);
+        sets[0] = &link;
+        len = ttl0_reply(wire, &link.name, ELPIS_T_A, ELPIS_SEC_ANSWER, sets, 1);
+        wire[3] |= ELPIS_RC_NXDOMAIN;
+        t = elpis_task_new(w);
+        t->qname = t->orig_qname = link.name;
+        t->qtype = t->orig_qtype = ELPIS_T_A;
+        t->qclass = ELPIS_CLASS_IN;
+        t->deleg.zone = low;
+        t->have_deleg = 1;
+        t->done_cb = nsaddr_bogus_done;
+        nsaddr_rcode = -1;
+        memset(&q, 0, sizeof q);
+        elpis_addr_parse(&q.server, "192.0.2.53", 53);
+        CHECK(elpis_msg_parse(&m, wire, len, ELPIS_PARSE_RESPONSE, &drop) ==
+              ELPIS_OK, "the reply parses");
+        elpis_resolver_on_response(t, &q, &m);
+        CHECK(nsaddr_rcode == ELPIS_RC_NOERROR && nsaddr_count == 4,
+              "a CNAME reply marked NXDOMAIN is followed, not believed "
+              "(rcode %d, %u records)", nsaddr_rcode, nsaddr_count);
+
+        /*
+         * A CNAME nobody has judged, into a denial already cached: its proof
+         * is not replayed, so ending there would send the CNAME out
+         * unchecked.  The target is asked for again -- of nobody, here.
+         */
+        ctx->conf.do_ipv4 = 0;
+        ctx->conf.do_ipv6 = 0;
+        for (k = 0; k < 2; k++) {
+            sz_cname(&link, k ? "j.child.test." : "u.child.test.",
+                     "lost.child.test.", "child.test.", sk_low, tag);
+            link.sec = (uint8_t)(k ? ELPIS_SEC_SECURE : ELPIS_SEC_UNCHECKED);
+            elpis_rcache_put_buf(ctx->rcache, &link, 0, 0);
+            elpis_name_from_text(&nm, "lost.child.test.");
+            elpis_rrset_buf_init(&mark, &nm, ELPIS_T_NXNAME, ELPIS_CLASS_IN, 300);
+            mark.flags = ELPIS_RRF_NXDOMAIN | ELPIS_RRF_JUDGED;
+            elpis_rrset_buf_add(&mark, (const uint8_t *)"", 1);
+            elpis_rcache_put_buf(ctx->rcache, &mark, 0, 0);
+            t = elpis_task_new(w);
+            t->qname = t->orig_qname = link.name;
+            t->qtype = t->orig_qtype = ELPIS_T_A;
+            t->qclass = ELPIS_CLASS_IN;
+            t->state = ELPIS_TS_LOOKUP;
+            t->done_cb = nsaddr_bogus_done;
+            nsaddr_rcode = -1;
+            elpis_task_step(t);
+            CHECK((nsaddr_rcode == ELPIS_RC_NXDOMAIN) == (k == 1),
+                  "%s CNAME into a cached denial (rcode %d)",
+                  k ? "a judged" : "an unjudged", nsaddr_rcode);
+        }
+
+        /*
+         * Denials that nothing validated.  A client that sets CD has its
+         * answer unchecked, but the denial went into the cache everyone
+         * reads: "dig +cd" for a name under dnssec-failed.org turned the
+         * next client's SERVFAIL into NXDOMAIN.
+         */
+        section("a denial cached unvalidated");
+        {
+            static elpis_rrset_buf_t fake;
+            const int nx = ELPIS_RC_NXDOMAIN, ok = ELPIS_RC_NOERROR;
+
+            sz_soa(&soa, "child.test.", sk_low, tag);
+            elpis_rrset_buf_init(&fake, &low, ELPIS_T_SOA, ELPIS_CLASS_IN, 300);
+            elpis_rrset_buf_add(&fake, soa.data + soa.off[0], soa.len[0]);
+            t_nsec(&r, rd, "child.test.", "real.child.test.", t_apex, 4);
+            sz_denial(&proof, ELPIS_T_NSEC, &r);
+            sz_sign(&proof, "child.test.", 2, "child.test.", sk_low, tag);
+
+            for (k = 0; k < 2; k++) {
+                const char *n = k ? "cd2.child.test." : "cd1.child.test.";
+                (void)sz_reply(w, n, 1, NULL, &fake, NULL,
+                               (unsigned)(k ? ok : nx));
+                v = sz_ask(w, n, 1);
+                CHECK(v == (k ? ok : nx), "%s: a client that sets CD gets it "
+                      "back (%d)", k ? "no data" : "no such name", v);
+                v = sz_ask(w, n, 0);
+                CHECK(v == ELPIS_RC_SERVFAIL, "and no other client does (%d)", v);
+            }
+            v = sz_ask(w, "www.cd1.child.test.", 0);
+            CHECK(v == ELPIS_RC_SERVFAIL,
+                  "nor for the names below it, by RFC 8020 (%d)", v);
+
+            /* The same name, honestly denied, to a client that validates. */
+            v = sz_reply(w, "cd1.child.test.", 0, NULL, &soa, &proof,
+                         (unsigned)nx);
+            CHECK(v == secure, "a proven denial takes its place (%d)", v);
+            v = sz_ask(w, "cd1.child.test.", 0);
+            CHECK(v == nx, "and is served from the cache (%d)", v);
+            v = sz_ask(w, "www.cd1.child.test.", 0);
+            CHECK(v == nx, "for the names below it too (%d)", v);
+
+            /* An unsigned zone's denial has nothing to prove, and must still
+             * be cached: that is most of the internet. */
+            elpis_name_from_text(&nm, "plain.test.");
+            elpis_rrset_buf_init(&fake, &nm, ELPIS_T_SOA, ELPIS_CLASS_IN, 300);
+            elpis_rrset_buf_add(&fake, soa.data + soa.off[0], soa.len[0]);
+            v = sz_reply(w, "no.plain.test.", 0, NULL, &fake, NULL,
+                         (unsigned)nx);
+            CHECK(v == insecure, "a denial from an unsigned zone (%d)", v);
+            v = sz_ask(w, "no.plain.test.", 0);
+            CHECK(v == nx, "is served from the cache (%d)", v);
+
+            /* An unsigned CNAME makes the chain insecure whatever its target
+             * says.  That is no verdict on the target's denial. */
+            elpis_name_from_text(&nm, "al.plain.test.");
+            for (k = 0; k < 2; k++) {
+                const char *n = k ? "far.child.test." : "zfar.child.test.";
+                elpis_name_t g;
+                elpis_name_from_text(&g, n);
+                elpis_rrset_buf_init(&link, &nm, ELPIS_T_CNAME, ELPIS_CLASS_IN,
+                                     300);
+                elpis_rrset_buf_add(&link, g.d, g.len);
+                v = sz_reply(w, n, 0, &link, &soa, &proof, (unsigned)nx);
+                CHECK(v == insecure, "an unsigned CNAME to %s (%d)", n, v);
+                v = sz_ask(w, n, 0);
+                CHECK(v == (k ? nx : ELPIS_RC_SERVFAIL), "%s (%d)",
+                      k ? "a denial proven there may be used directly"
+                        : "one that was not may not", v);
+            }
+
+            /*
+             * The race.  A client's denial is filed, and its validation waits
+             * for child.test.'s keys.  Meanwhile a client with CD set brings
+             * a forged one for the same name, which takes its place in the
+             * cache.  The first is then proven, and that must not vouch for
+             * the second.  k == 0 is the same wait with nobody in between.
+             */
+            elpis_rrset_buf_init(&fake, &low, ELPIS_T_SOA, ELPIS_CLASS_IN, 300);
+            elpis_rrset_buf_add(&fake, soa.data + soa.off[0], soa.len[0]);
+            for (k = 0; k < 2; k++) {
+                const char *n = k ? "race1.child.test." : "race0.child.test.";
+                const elpis_rrset_buf_t *deny[2];
+                int verdict = -1;
+
+                elpis_rcache_del(ctx->rcache, &low, ELPIS_T_DNSKEY,
+                                 ELPIS_CLASS_IN);
+                t = elpis_task_new(w);
+                elpis_name_from_text(&t->qname, n);
+                t->orig_qname = t->qname;
+                t->qtype = t->orig_qtype = ELPIS_T_A;
+                t->qclass = ELPIS_CLASS_IN;
+                t->deleg.zone = low;
+                t->have_deleg = 1;
+                t->done_cb  = ttl0_done;
+                t->done_ctx = &verdict;
+                deny[0] = &soa;
+                deny[1] = &proof;
+                len = ttl0_reply(wire, &t->qname, ELPIS_T_A,
+                                 ELPIS_SEC_AUTHORITY, deny, 2);
+                wire[3] |= ELPIS_RC_NXDOMAIN;
+                CHECK(elpis_msg_parse(&m, wire, len, ELPIS_PARSE_RESPONSE,
+                                      &drop) == ELPIS_OK, "the denial parses");
+                elpis_resolver_on_response(t, &q, &m);
+                CHECK(verdict == -1 && t->children != NULL &&
+                      t->children->qtype == ELPIS_T_DNSKEY,
+                      "the denial waits for the zone's keys (%d)", verdict);
+                if (verdict != -1)
+                    break;              /* t is gone */
+
+                if (k) {
+                    (void)sz_reply(w, n, 1, NULL, &fake, NULL, (unsigned)nx);
+                    CHECK(verdict == -1, "still waiting after the +cd query");
+                }
+                sets[0] = &keys;
+                len = ttl0_reply(wire, &low, ELPIS_T_DNSKEY, ELPIS_SEC_ANSWER,
+                                 sets, 1);
+                CHECK(ttl0_feed(t, "child.test.", ELPIS_T_DNSKEY, wire, len),
+                      "the keys arrive");
+                CHECK(verdict == secure, "its own denial is proven (%d)",
+                      verdict);
+                v = sz_ask(w, n, 0);
+                CHECK(v == (k ? ELPIS_RC_SERVFAIL : nx), "%s (%d)",
+                      k ? "the one swapped in is not served on its strength"
+                        : "and with no swap, served from the cache", v);
+                v = sz_ask(w, n, 1);
+                CHECK(v == nx, "a client that sets CD gets what is there (%d)",
+                      v);
+            }
+        }
+    }
+
+out:
+    if (w != NULL) {
+        if (w->loop != NULL) {
+            elpis_resolver_fini(w);
+            elpis_loop_free(w->loop);
+        }
+        elpis_free(w->rrbuf);
+        elpis_free(w->rd1);
+        elpis_free(w->rd2);
+        elpis_free(w->txbuf);
+    }
+    if (ctx != NULL) {
+        elpis_cache_free(ctx->rcache);
+        elpis_cache_free(ctx->dcache);
+        elpis_cache_free(ctx->infra);
+        elpis_ta_free(ctx->ta);
+    }
+    elpis_free(ctx);
+    elpis_free(w);
+}
+
 static void test_weak_rsa_keys(void)
 {
     section("weak RSA keys");
@@ -7720,6 +8567,7 @@ int main(void)
     test_licence();
     test_insecure_delegation();
     test_wildcard_nodata();
+    test_signer_zone();
     test_weak_rsa_keys();
     test_sec_link();
     test_ta_file();

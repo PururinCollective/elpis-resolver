@@ -408,6 +408,7 @@ static int add_rrset(elpis_task_t *t, elpis_section_t sec,
          * asked while the first copy was still being validated.
          */
         t->ans.zone_labels = b->zone_labels;
+        t->ans.cached_sec = b->sec;
         if (elpis_rrlist_add(&t->ans, sec, &b->name, b->type, b->klass, b->ttl,
                              b->data + b->off[i], b->len[i]) != ELPIS_OK)
             return ELPIS_ENOMEM;
@@ -561,6 +562,97 @@ static int stale_lapsed(const elpis_conf_t *c, const elpis_rrset_buf_t *b)
 }
 
 /*
+ * May this cached RRset be used, if a wildcard answered for it?  The NSEC or
+ * NSEC3 that proves the name itself does not exist came with the reply and is
+ * not kept with the RRset.  So a set not judged yet can no longer be, and
+ * would be called bogus for a proof its zone did send: ask again, and the
+ * reply brings it.  Nor can a client that set DO be answered from here, since
+ * it may be validating too.  One already judged serves everyone else.
+ *
+ * Unless this resolution already holds the reply it came in, as after a
+ * CNAME: that copy stays, with its proof beside it.
+ */
+static int wildcard_usable(const elpis_task_t *t, const elpis_rrset_buf_t *b)
+{
+    if (!elpis_rrset_expanded(b) ||
+        ans_has_rrset(t, ELPIS_SEC_ANSWER, &b->name, b->type))
+        return 1;
+    if (t->client_do)
+        return 0;
+    return !t->w->ctx->conf.dnssec || t->client_cd ||
+           b->sec == (uint8_t)ELPIS_SEC_SECURE ||
+           b->sec == (uint8_t)ELPIS_SEC_INSECURE;
+}
+
+/*
+ * May this cached denial be the answer?
+ *
+ * Only one that was validated (ELPIS_RRF_JUDGED).  Denials are filed as they
+ * arrive, and one that arrived for a client with CD set is never judged; it
+ * was then served to everybody.  "dig +cd" for any name under
+ * dnssec-failed.org turned the next client's SERVFAIL into NXDOMAIN.  An
+ * unjudged one is a miss: asked for again, it comes with its proof.
+ *
+ * And not while a link of the chain before it is still unjudged: the proof is
+ * not replayed into the answer, so there is no validating the two together,
+ * and the answer went out with a CNAME off the wire that nothing had checked.
+ *
+ * Exempt are the lookups that are never validated themselves: the
+ * validator's own for DS and DNSKEY, which it proves its own way, and warming,
+ * whose results go to no client.
+ */
+static int denial_usable(const elpis_task_t *t, const elpis_rrset_buf_t *b)
+{
+    const elpis_conf_t *c = &t->w->ctx->conf;
+
+    if (!c->dnssec || c->dnssec_permissive || t->client_cd || t->warming)
+        return 1;
+    if (t->depth > 0 && (t->qtype == ELPIS_T_DS || t->qtype == ELPIS_T_DNSKEY))
+        return 1;
+    if (!(b->flags & ELPIS_RRF_JUDGED))
+        return 0;
+    return t->restarts == 0 || t->sec != ELPIS_SEC_UNCHECKED;
+}
+
+/* What a filed denial says, so a later look can tell it from another. */
+static uint64_t denial_digest(const elpis_rrset_buf_t *b)
+{
+    uint8_t h[32];
+    uint64_t v;
+
+    elpis_sha256(b->data, b->used, h);
+    memcpy(&v, h, sizeof v);
+    return v != 0 ? v : 1;
+}
+
+/*
+ * Mark the denial this resolution filed as judged.  If it is still the one
+ * there: while the validator waited on a key, a client with CD set could have
+ * brought another, and that one has been seen by nobody.
+ */
+static void denial_mark(elpis_task_t *t)
+{
+    elpis_worker_t *w = t->w;
+    elpis_rrset_buf_t *b = w->rrbuf;
+
+    if (t->denial_tag == 0 || t->client_cd || t->val_unavailable)
+        return;
+    /* With no trust anchor over the name there is nothing to judge by. */
+    if (!t->denial_ok &&
+        !(t->sec == ELPIS_SEC_INDETERMINATE && t->restarts == 0))
+        return;
+    if (elpis_rcache_get(w->ctx->rcache, &t->qname,
+                         t->rcode == ELPIS_RC_NXDOMAIN
+                             ? (uint16_t)ELPIS_T_NXNAME : t->qtype,
+                         t->qclass, elpis_cached_now_s(), 0, b) != ELPIS_OK ||
+        !(b->flags & (ELPIS_RRF_NXDOMAIN | ELPIS_RRF_NODATA)) ||
+        (b->flags & ELPIS_RRF_JUDGED) || denial_digest(b) != t->denial_tag)
+        return;
+    b->flags |= ELPIS_RRF_JUDGED;
+    elpis_rcache_put_buf(w->ctx->rcache, b, w->ctx->conf.serve_stale, 0);
+}
+
+/*
  * Returns 1 when the caches could answer outright.  CNAME chains are followed
  * here too, so a fully cached chain costs no network traffic at all.
  */
@@ -581,7 +673,9 @@ static int cache_try(elpis_task_t *t)
         if (elpis_rcache_get(w->ctx->rcache, &t->qname, t->qtype, t->qclass,
                              now, c->serve_stale, b) == ELPIS_OK &&
             !(b->flags & ELPIS_RRF_REFERRAL) && !stale_lapsed(c, b) &&
-            ecs_usable(t, b)) {
+            (!(b->flags & (ELPIS_RRF_NXDOMAIN | ELPIS_RRF_NODATA)) ||
+             denial_usable(t, b)) &&
+            wildcard_usable(t, b) && ecs_usable(t, b)) {
             /*
              * A negative entry is never anything but unchecked -- its proof is
              * kept for the validator's own use, not replayed into answers --
@@ -626,7 +720,8 @@ static int cache_try(elpis_task_t *t)
             elpis_rcache_get(w->ctx->rcache, &t->qname, ELPIS_T_CNAME,
                              t->qclass, now, c->serve_stale, b) == ELPIS_OK &&
             b->count > 0 && !(b->flags & (ELPIS_RRF_NXDOMAIN | ELPIS_RRF_NODATA)) &&
-            !stale_lapsed(c, b) && ecs_usable(t, b)) {
+            !stale_lapsed(c, b) && wildcard_usable(t, b) &&
+            ecs_usable(t, b)) {
             elpis_name_t target;
             if (elpis_rdata_target(ELPIS_T_CNAME, b->data + b->off[0],
                                    b->len[0], &target) != ELPIS_OK)
@@ -664,7 +759,8 @@ static int cache_try(elpis_task_t *t)
             if ((int)t->qname.labels > routed &&
                 elpis_rcache_get(w->ctx->rcache, &t->qname, ELPIS_T_NXNAME,
                                  t->qclass, now, 0, b) == ELPIS_OK &&
-                (b->flags & ELPIS_RRF_NXDOMAIN) && ecs_usable(t, b)) {
+                (b->flags & ELPIS_RRF_NXDOMAIN) && denial_usable(t, b) &&
+                ecs_usable(t, b)) {
                 t->rcode = ELPIS_RC_NXDOMAIN;
                 add_negative_soa(t, b);
                 chain_sec(t, b->sec);
@@ -694,7 +790,7 @@ static int cache_try(elpis_task_t *t)
                     break;
                 if (elpis_rcache_get(w->ctx->rcache, &up, ELPIS_T_NXNAME,
                                      t->qclass, now, 0, b) == ELPIS_OK &&
-                    (b->flags & ELPIS_RRF_NXDOMAIN)) {
+                    (b->flags & ELPIS_RRF_NXDOMAIN) && denial_usable(t, b)) {
                     t->rcode = ELPIS_RC_NXDOMAIN;
                     add_negative_soa(t, b);
                     chain_sec(t, b->sec);
@@ -1770,6 +1866,59 @@ static void copy_denial_records(elpis_task_t *t, const elpis_msg_t *m)
     }
 }
 
+/*
+ * The other reply that needs its NSEC or NSEC3 records: a positive one, or a
+ * CNAME, that a wildcard answered.  They prove that the name itself does not
+ * exist, without which the validator refuses the expansion.  Only for a reply
+ * with such a record in it, since every record taken in here has to validate,
+ * and only the proof, not the rest of the authority section's signatures.
+ *
+ * Two links of one chain can bring the same NSEC twice.  A different one at
+ * the same owner is left out: together they would match neither signature.
+ */
+static void copy_wildcard_proof(elpis_task_t *t, const elpis_msg_t *m,
+                                const elpis_name_t *zone)
+{
+    elpis_rr_iter_t it;
+    elpis_rr_t rr;
+    uint8_t *rd = t->w->rd2;
+    int drop = 0, expanded = 0;
+
+    if (!t->client_do && !t->w->ctx->conf.dnssec)
+        return;
+    elpis_rr_iter(&it, m, ELPIS_SEC_ANSWER);
+    while (!expanded && elpis_rr_next(&it, &rr, &drop) == ELPIS_OK)
+        expanded = rr.type == ELPIS_T_RRSIG && rr.rdlen >= 19 &&
+                   elpis_labels_expand(&rr.name, m->wire[rr.rdoff + 3]);
+    if (!expanded)
+        return;
+
+    elpis_rr_iter(&it, m, ELPIS_SEC_AUTHORITY);
+    while (elpis_rr_next(&it, &rr, &drop) == ELPIS_OK) {
+        size_t rdlen;
+        uint16_t type = rr.type;
+
+        if (rr.klass != t->qclass || !in_bailiwick(&rr.name, zone))
+            continue;
+        if (type == ELPIS_T_RRSIG && rr.rdlen >= 19)
+            type = elpis_get16(m->wire + rr.rdoff);
+        if (type != ELPIS_T_NSEC && type != ELPIS_T_NSEC3)
+            continue;
+        if (elpis_rdata_canonical(rr.type, m->wire, m->len, rr.rdoff,
+                                  rr.rdlen, rd, ELPIS_MAX_MSG, &rdlen, 1) != ELPIS_OK ||
+            rdlen > 0xFFFFu)
+            continue;
+        if (elpis_rrlist_has(&t->ans, &rr.name, rr.type, rd, (uint16_t)rdlen))
+            continue;
+        if (rr.type != ELPIS_T_RRSIG &&
+            ans_has_rrset(t, ELPIS_SEC_AUTHORITY, &rr.name, rr.type))
+            continue;
+        rrlist_add_stamped(t, ELPIS_SEC_AUTHORITY, &rr.name, rr.type,
+                           rr.klass, elpis_clamp_ttl(&t->w->ctx->conf, rr.ttl),
+                           rd, (uint16_t)rdlen);
+    }
+}
+
 /* Find the SOA that proves a negative answer and cache the marker. */
 static void cache_negative(elpis_task_t *t, const elpis_msg_t *m, int nxdomain)
 {
@@ -1779,6 +1928,7 @@ static void cache_negative(elpis_task_t *t, const elpis_msg_t *m, int nxdomain)
     elpis_rr_t rr;
     int drop = 0;
 
+    t->denial_tag = 0;
     elpis_rr_iter(&it, m, ELPIS_SEC_AUTHORITY);
     while (elpis_rr_next(&it, &rr, &drop) == ELPIS_OK) {
         uint8_t rd[ELPIS_MAX_NAME * 2 + 64];
@@ -1872,6 +2022,7 @@ static void cache_negative(elpis_task_t *t, const elpis_msg_t *m, int nxdomain)
             }
         }
         cache_rrset(t, b);
+        t->denial_tag = ttl != 0 ? denial_digest(b) : 0;
 
 answer:
         /* Carry the SOA into the reply so the client sees the proof, and the
@@ -2226,6 +2377,7 @@ void elpis_resolver_on_response(elpis_task_t *t, elpis_outq_t *q,
             return;
         }
         t->qname       = newname;
+        t->sec         = ELPIS_SEC_UNCHECKED;   /* as for a CNAME */
         t->have_deleg  = 0;
         t->ntried      = 0;
         t->rounds      = 0;
@@ -2274,16 +2426,17 @@ void elpis_resolver_on_response(elpis_task_t *t, elpis_outq_t *q,
                 rr.type != ELPIS_T_CNAME)
                 accept_rr(t, ELPIS_SEC_ANSWER, m, &rr);
         }
+        copy_wildcard_proof(t, m, &zone);
         note_ecs(t, q);
         cache_message_rrsets(t, m, &zone, ELPIS_SEC_ANSWER);
 
-        if (rcode == ELPIS_RC_NXDOMAIN) {
-            t->rcode = ELPIS_RC_NXDOMAIN;
-            t->state = ELPIS_TS_VALIDATE;
-            elpis_task_step(t);
-            return;
-        }
-
+        /*
+         * NXDOMAIN here speaks of the end of the chain (RFC 6604), and it
+         * used to end the resolution, with the CNAME for all its proof.  The
+         * rcode is not signed: set on an honest reply, it denied a target
+         * that exists.  Followed like any other CNAME, the target is denied
+         * by its own zone, with an SOA to cache it by.
+         */
         elpis_name_lower(&target);
         if (elpis_name_eq(&target, &t->qname) ||
             ++t->restarts > ELPIS_MAX_CNAME_CHAIN) {
@@ -2291,6 +2444,7 @@ void elpis_resolver_on_response(elpis_task_t *t, elpis_outq_t *q,
             return;
         }
         t->qname = target;
+        t->sec = ELPIS_SEC_UNCHECKED;   /* this link, whatever came before */
         t->have_deleg = 0;
         t->ntried = 0;
         t->rounds = 0;
@@ -2315,6 +2469,7 @@ void elpis_resolver_on_response(elpis_task_t *t, elpis_outq_t *q,
                 continue;
             accept_rr(t, ELPIS_SEC_ANSWER, m, &rr);
         }
+        copy_wildcard_proof(t, m, &zone);
         note_ecs(t, q);
         cache_message_rrsets(t, m, &zone, ELPIS_SEC_ANSWER);
         t->aa = (m->hdr.flags & ELPIS_FLAG_AA) ? 1u : 0u;
@@ -2916,6 +3071,8 @@ static void task_finish(elpis_task_t *t)
         t->sec = ELPIS_SEC_INDETERMINATE;
         t->sentinel_fail = 1;
     }
+
+    denial_mark(t);
 
     /*
      * In chain order before it is filed or sent, so the message cache replays

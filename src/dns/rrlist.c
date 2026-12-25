@@ -22,6 +22,7 @@ void elpis_rrlist_clear(elpis_rrlist_t *l)
     l->plen = 0;
     l->zone_labels = 0;
     l->tailored = 0;
+    l->cached_sec = 0;
 }
 
 void elpis_rrlist_free(elpis_rrlist_t *l)
@@ -100,6 +101,8 @@ int elpis_rrlist_add(elpis_rrlist_t *l, elpis_section_t sec,
     l->zone_labels = 0;
     e->tailored = l->tailored;
     l->tailored = 0;
+    e->cached_sec = l->cached_sec;
+    l->cached_sec = 0;
     l->n++;
     return ELPIS_OK;
 }

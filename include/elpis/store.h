@@ -183,6 +183,14 @@ typedef struct {
  * never come here at all.
  */
 #define ELPIS_RRF_ECS_LOCAL 0x40u
+/*
+ * A denial that was validated, on its own account, for a resolution that did
+ * not set CD.  Without it only a client that set CD is answered from it.  A
+ * flag and not a verdict in `sec`: INSECURE on a DS denial already means a
+ * proven unsigned cut (note_unsigned_zone() in dnssec.c), and the proof is
+ * not replayed, so no answer from here carries AD anyway.
+ */
+#define ELPIS_RRF_JUDGED 0x80u
 
 elpis_cache_t *elpis_rcache_new(uint64_t bytes, unsigned shards);
 
