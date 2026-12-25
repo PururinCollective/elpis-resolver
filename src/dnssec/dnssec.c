@@ -636,6 +636,61 @@ int elpis_rrsig_verify(const elpis_conf_t *conf,
     return ELPIS_EBOGUS;
 }
 
+int elpis_labels_expand(const elpis_name_t *owner, unsigned labels)
+{
+    unsigned have = owner->labels;
+
+    if (have > 0 && owner->d[0] == 1 && owner->d[1] == '*')
+        have--;                          /* RFC 4034 section 3.1.3 */
+    return labels < have;
+}
+
+int elpis_rrset_expanded(const elpis_rrset_buf_t *set)
+{
+    unsigned i;
+
+    for (i = 0; i < set->sigcount; i++)
+        if (set->len[set->count + i] >= 19 &&
+            elpis_labels_expand(&set->name,
+                                set->data[set->off[set->count + i] + 3]))
+            return 1;
+    return 0;
+}
+
+/*
+ * None of this used to be asked.  The signer named in an RRSIG chose the keys
+ * it was checked with, so the holder of any signed zone could sign a record
+ * for any name anywhere, and it was secure, AD and all.  And a Labels count
+ * below the signer's own rebuilds the owner as a wildcard of the parent zone:
+ * the cross-zone forgery of CVE-2026-11721 (BIND) and CVE-2026-52688
+ * (PowerDNS Recursor), which only the missing RFC 8198 synthesis kept from
+ * working here.
+ *
+ * NSEC and NSEC3 because the one at a wildcard, replayed as an expansion, is
+ * a genuine signature over "this name has only these types", for any name
+ * under it.
+ */
+int elpis_rrsig_fits(const elpis_name_t *owner, uint16_t type,
+                     const uint8_t *sig, size_t siglen, elpis_name_t *signer)
+{
+    elpis_name_t sn;
+    size_t used;
+
+    if (siglen < 19 ||
+        elpis_name_parse_nocomp(&sn, sig + 18, siglen - 18u, &used) != ELPIS_OK)
+        return 0;
+    if (!elpis_name_is_subdomain(owner, &sn) || sig[3] < sn.labels)
+        return 0;
+    if ((type == ELPIS_T_NSEC || type == ELPIS_T_NSEC3) &&
+        elpis_labels_expand(owner, sig[3]))
+        return 0;
+    if (signer != NULL) {
+        elpis_name_lower(&sn);
+        *signer = sn;
+    }
+    return 1;
+}
+
 int elpis_rrset_validate(const elpis_conf_t *conf,
                          const elpis_rrset_buf_t *set,
                          const elpis_rrset_buf_t *keys,
@@ -662,10 +717,16 @@ int elpis_rrset_validate(const elpis_conf_t *conf,
         const uint8_t *sig = set->data + set->off[set->count + i];
         uint16_t siglen = set->len[set->count + i];
         unsigned tagged = 0;
+        elpis_name_t signer;
 
         if (siglen < 19)
             continue;
         saw_sig = 1;
+        /* Before any key is looked at: a signature that is not this zone's
+         * to make must not count as one by a weak key either, below. */
+        if (!elpis_rrsig_fits(&set->name, set->type, sig, siglen, &signer) ||
+            !elpis_name_eq(&signer, &keys->name))
+            continue;
 
         for (j = 0; j < keys->count && fails < VAL_SIG_TRIES; j++) {
             const uint8_t *key = keys->data + keys->off[j];
@@ -689,7 +750,7 @@ int elpis_rrset_validate(const elpis_conf_t *conf,
             if (rc == ELPIS_OK) {
                 if (wildcard_out != NULL) {
                     uint8_t labels = sig[3];
-                    if (labels < set->name.labels) {
+                    if (elpis_labels_expand(&set->name, labels)) {
                         elpis_name_t suffix;
                         if (elpis_name_suffix(&set->name, labels, &suffix) == 0)
                             elpis_name_prepend(wildcard_out,
@@ -873,6 +934,9 @@ size_t elpis_rrset_why(const elpis_conf_t *conf,
 
         if (keys != NULL && !elpis_name_eq(&signer, &keys->name))
             why_add(out, cap, &len, "not the key set's zone");
+        else if (!elpis_rrsig_fits(&set->name, set->type, sig, siglen, NULL))
+            why_add(out, cap, &len, "%u labels signed, which is not that "
+                    "zone's to sign for this name", sig[3]);
         else if (key == NULL)
             why_add(out, cap, &len, "no key with that tag");
         else if (!(flags & ELPIS_DNSKEY_ZONE))
@@ -1192,6 +1256,13 @@ typedef struct {
      * there is unsigned -- not a signed record stripped of its signatures. */
     uint8_t           cut[VAL_MAX_SIGNERS];
     unsigned          nsigners, si;
+    /*
+     * One past the signers[] entry for a target denied without so much as an
+     * SOA (denied_bare()), or 0.  There is no record to judge it by, only
+     * whether the target is in an unsigned zone: bare_insecure, once walked.
+     */
+    unsigned          bare;
+    unsigned          bare_insecure : 1;
 
     elpis_name_t      anchor;     /* trust anchor covering signers[si]   */
     elpis_name_t      cur;        /* deepest zone with validated keys    */
@@ -2157,7 +2228,13 @@ static void put_material(elpis_task_t *t, const elpis_rrset_buf_t *set)
     }
 }
 
-/* The signer of the RRset led by index `i`, if it has one. */
+/*
+ * The signer of the RRset led by index `i`, if it has one.  A signature that
+ * cannot be this RRset's (elpis_rrsig_fits()) is passed over, so a set with
+ * nothing else on it is an unsigned one and is judged as such.  Taken at its
+ * word, one naming some unsigned zone made the set insecure instead: any
+ * signed name could be forged by adding a junk signature.
+ */
 static int set_signer(elpis_task_t *t, unsigned i, elpis_name_t *out)
 {
     const elpis_trr_t *rr = &t->ans.rr[i];
@@ -2169,7 +2246,6 @@ static int set_signer(elpis_task_t *t, unsigned i, elpis_name_t *out)
 
     for (j = 0; j < t->ans.n; j++) {
         const elpis_trr_t *r2 = &t->ans.rr[j];
-        size_t used;
         if (r2->type != ELPIS_T_RRSIG || r2->rdlen < 19)
             continue;
         if (elpis_get16(elpis_trr_rd(&t->ans, j)) != rr->type)
@@ -2178,10 +2254,9 @@ static int set_signer(elpis_task_t *t, unsigned i, elpis_name_t *out)
             continue;
         if (!elpis_name_eq(&o2, &owner))
             continue;
-        if (elpis_name_parse_nocomp(out, elpis_trr_rd(&t->ans, j) + 18,
-                                    r2->rdlen - 18u, &used) != ELPIS_OK)
+        if (!elpis_rrsig_fits(&owner, rr->type, elpis_trr_rd(&t->ans, j),
+                              r2->rdlen, out))
             continue;
-        elpis_name_lower(out);
         return 1;
     }
     return 0;
@@ -2191,30 +2266,94 @@ static int set_signer(elpis_task_t *t, unsigned i, elpis_name_t *out)
 /* Denial of existence                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Does the answer section hold anything at the name the chain ended at? */
+static int target_answered(const elpis_task_t *t)
+{
+    elpis_name_t owner;
+    unsigned i;
+
+    if (t->rcode == ELPIS_RC_NXDOMAIN)
+        return 0;
+    for (i = 0; i < t->ans.n; i++) {
+        if (t->ans.rr[i].section != (uint8_t)ELPIS_SEC_ANSWER ||
+            t->ans.rr[i].type == ELPIS_T_RRSIG)
+            continue;
+        if (elpis_trr_get_name(&t->ans, i, &owner) == ELPIS_OK &&
+            elpis_name_eq(&owner, &t->qname))
+            return 1;
+    }
+    return 0;
+}
+
+/* The SOA of the denial, by index. */
+static int denial_soa(const elpis_task_t *t, unsigned *idx)
+{
+    elpis_name_t owner;
+    unsigned i;
+
+    for (i = 0; i < t->ans.n; i++) {
+        if (t->ans.rr[i].section != (uint8_t)ELPIS_SEC_AUTHORITY ||
+            t->ans.rr[i].type != ELPIS_T_SOA)
+            continue;
+        if (elpis_trr_get_name(&t->ans, i, &owner) == ELPIS_OK &&
+            elpis_name_is_subdomain(&t->qname, &owner)) {
+            *idx = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * A CNAME, and then a target denied with no SOA.  An unsigned zone may do
+ * that, badly, and so does an answer the resolver made up for a server that
+ * sends nothing (synth_nodata()).  From a signed zone it is a forgery.  The
+ * records at hand are all the CNAME's, so the target needs a walk of its own.
+ */
+static int denied_bare(const elpis_task_t *t)
+{
+    unsigned i;
+    return t->ans.n > 0 && !target_answered(t) && !denial_soa(t, &i);
+}
+
 /*
  * Signatures only prove the NSEC/NSEC3 records are genuine.  Replaying a
  * genuine record from elsewhere in the zone would otherwise turn any name
  * into an NXDOMAIN, so the proof has to be checked against the question.
+ *
+ * The question is t->qname: after a CNAME, its target.  A CNAME in the answer
+ * section used to pass for an answer and end the check, so behind any signed
+ * CNAME a target could be denied by an NSEC from elsewhere, or by the rcode
+ * alone, and the client got it with AD.
+ *
+ * A chain crosses zones, and an earlier link may have brought NSEC records of
+ * its own (copy_wildcard_proof()).  Only those signed by the zone whose SOA
+ * came with the denial are its proof; `zone` is for a denial with no SOA.
  *
  * 0 when the denial is not proven, 1 when it is, ELPIS_NSEC3_OPTOUT_PROOF
  * when it rests on an opt-out span and so may not carry AD.
  */
 static int check_denial(elpis_task_t *t, const elpis_name_t *zone)
 {
+    elpis_name_t apex;
     elpis_denial_rr_t rrs[32];
     unsigned n = 0;
     unsigned i;
     int have_nsec3 = 0, have_nsec = 0;
-    int answered = 0;
+
+    if (target_answered(t))
+        return 1;                       /* not a negative answer */
+    if (denial_soa(t, &i) && set_signer(t, i, &apex))
+        zone = &apex;
 
     for (i = 0; i < t->ans.n; i++) {
         const elpis_trr_t *rr = &t->ans.rr[i];
-        if (rr->section == (uint8_t)ELPIS_SEC_ANSWER &&
-            rr->type != ELPIS_T_RRSIG)
-            answered = 1;
+        elpis_name_t sn;
         if (rr->section != (uint8_t)ELPIS_SEC_AUTHORITY)
             continue;
         if (rr->type != ELPIS_T_NSEC && rr->type != ELPIS_T_NSEC3)
+            continue;
+        if (!set_signer(t, i, &sn) || !elpis_name_eq(&sn, zone))
             continue;
         if (n >= ELPIS_ARRAY_LEN(rrs))
             break;
@@ -2227,8 +2366,6 @@ static int check_denial(elpis_task_t *t, const elpis_name_t *zone)
         n++;
     }
 
-    if (answered)
-        return 1;                       /* not a negative answer */
     if (n == 0) {
         /*
          * A signed zone must supply a proof.  Without one there is no way to
@@ -2620,20 +2757,70 @@ static void classify_unsigned_for_current(elpis_task_t *t, val_t *v, int reached
     }
 }
 
-/* Validate every RRset signed by the zone we currently hold keys for. */
+/*
+ * Do the NSEC or NSEC3 records in this answer, verified for the zone in hand,
+ * show that a wildcard with a parent of `labels` labels may answer for
+ * `name`?  0, 1 or ELPIS_NSEC3_OPTOUT_PROOF, as the proofs themselves say.
+ */
+static int wildcard_proven(elpis_task_t *t, const val_t *v,
+                           const elpis_name_t *name, unsigned labels)
+{
+    const elpis_name_t *zone = &v->signers[v->si];
+    elpis_denial_rr_t rrs[32];
+    unsigned i, n = 0;
+    int have_nsec3 = 0, have_nsec = 0, r;
+
+    for (i = 0; i < t->ans.n && i < VAL_MAX_SETS; i++) {
+        const elpis_trr_t *rr = &t->ans.rr[i];
+        elpis_name_t sn;
+
+        if ((rr->type != ELPIS_T_NSEC && rr->type != ELPIS_T_NSEC3) ||
+            v->status[i] != SS_SECURE)
+            continue;
+        if (!set_signer(t, i, &sn) || !elpis_name_eq(&sn, zone))
+            continue;
+        if (n >= ELPIS_ARRAY_LEN(rrs))
+            break;
+        if (elpis_trr_get_name(&t->ans, i, &rrs[n].owner) != ELPIS_OK)
+            continue;
+        rrs[n].rd    = elpis_trr_rd(&t->ans, i);
+        rrs[n].rdlen = rr->rdlen;
+        if (rr->type == ELPIS_T_NSEC3) have_nsec3 = 1;
+        else                           have_nsec  = 1;
+        n++;
+    }
+    if (have_nsec3 &&
+        (r = elpis_nsec3_proves_wildcard(rrs, n, name, labels, zone)) != 0)
+        return r;
+    return have_nsec && elpis_nsec_proves_wildcard(rrs, n, name, labels);
+}
+
+/*
+ * Validate every RRset signed by the zone we currently hold keys for: the
+ * NSEC and NSEC3 sets first, since a wildcard's answer rests on them.
+ *
+ * An RRset expanded from a wildcard is genuine for any name under it, so the
+ * signature alone does not say it answers this one.  Nothing asked for the
+ * rest, and *.example.com could be replayed over a www.example.com that
+ * exists.
+ */
 static void verify_for_current(elpis_task_t *t, val_t *v)
 {
     elpis_worker_t *w = t->w;
     elpis_rrset_buf_t *set = w->rrbuf;
     int64_t now = elpis_wall_s();
-    unsigned i;
+    unsigned k, nset = t->ans.n < VAL_MAX_SETS ? t->ans.n : VAL_MAX_SETS;
 
-    for (i = 0; i < t->ans.n && i < VAL_MAX_SETS; i++) {
-        elpis_name_t sn;
+    for (k = 0; k < 2u * nset; k++) {
+        unsigned i = k % nset;
+        elpis_name_t sn, wild;
         int ede = -1;
         int rc;
 
         if (v->status[i] != SS_UNKNOWN)
+            continue;
+        if (k < nset && t->ans.rr[i].type != ELPIS_T_NSEC &&
+            t->ans.rr[i].type != ELPIS_T_NSEC3)
             continue;
         if (!set_must_be_signed(t, &t->ans.rr[i]) || !set_leader(t, i))
             continue;
@@ -2642,7 +2829,36 @@ static void verify_for_current(elpis_task_t *t, val_t *v)
         if (!build_set(t, i, set))
             continue;
 
-        rc = elpis_rrset_validate(&w->ctx->conf, set, &v->keys, now, NULL, &ede);
+        wild.len = 0;
+        rc = elpis_rrset_validate(&w->ctx->conf, set, &v->keys, now, &wild, &ede);
+        if (rc == ELPIS_OK && wild.len != 0 &&
+            t->ans.rr[i].cached_sec != (uint8_t)ELPIS_SEC_SECURE) {
+            int proof =
+                t->ans.rr[i].cached_sec == (uint8_t)ELPIS_SEC_INSECURE
+                    ? ELPIS_NSEC3_OPTOUT_PROOF
+                    : wildcard_proven(t, v, &set->name, wild.labels - 1u);
+
+            if (proof == 0 && v->want_rekey)
+                continue;       /* the proof itself waits for newer keys */
+            if (proof == 0 && w->ctx->conf.harden_dnssec_stripped) {
+                char nb[ELPIS_MAX_NAME * 4], wb[ELPIS_MAX_NAME * 4];
+                v->status[i] = SS_BOGUS;
+                if (t->ede < 0)
+                    t->ede = ELPIS_EDE_NSEC_MISSING;
+                note_why(t, "%s %s came from %s, with no proof that the name "
+                         "itself does not exist",
+                         elpis_name_str(&set->name, nb, sizeof nb),
+                         elpis_type_name(set->type),
+                         elpis_name_str(&wild, wb, sizeof wb));
+                continue;
+            }
+            if (proof != 1) {           /* opt-out: RFC 5155 section 9.2 */
+                v->status[i] = SS_INSECURE;
+                set->sec = (uint8_t)ELPIS_SEC_INSECURE;
+                put_verdict(t, i, set);
+                continue;
+            }
+        }
         if (rc == ELPIS_OK) {
             v->status[i] = SS_SECURE;
             /*
@@ -2706,6 +2922,42 @@ static void mark_insecure_for_current(elpis_task_t *t, val_t *v)
     }
 }
 
+/*
+ * The walk ended above this signer with no unsigned delegation proven on the
+ * way: there is no such zone, or it is signed and its parent's say-so was
+ * kept from us.  Counted insecure, it let a forged record for any signed name
+ * through by naming the record's own owner as the signer.  The same question
+ * classify_unsigned_for_current() asks of a set with no signature at all.
+ */
+static void mark_unreached_for_current(elpis_task_t *t, val_t *v)
+{
+    unsigned i;
+
+    for (i = 0; i < t->ans.n && i < VAL_MAX_SETS; i++) {
+        char nb[ELPIS_MAX_NAME * 4], sb[ELPIS_MAX_NAME * 4];
+        char cb[ELPIS_MAX_NAME * 4];
+        elpis_name_t sn, owner;
+
+        if (v->status[i] != SS_UNKNOWN)
+            continue;
+        if (!set_must_be_signed(t, &t->ans.rr[i]) || !set_leader(t, i))
+            continue;
+        if (!set_signer(t, i, &sn) || !elpis_name_eq(&sn, &v->signers[v->si]))
+            continue;
+        if (elpis_trr_get_name(&t->ans, i, &owner) != ELPIS_OK)
+            continue;
+        v->status[i] = SS_BOGUS;
+        if (t->ede < 0)
+            t->ede = ELPIS_EDE_DNSSEC_BOGUS;
+        note_why(t, "%s %s is signed by %s, and neither keys nor an unsigned "
+                 "delegation were proven for it below %s",
+                 elpis_name_str(&owner, nb, sizeof nb),
+                 elpis_type_name(t->ans.rr[i].type),
+                 elpis_name_str(&sn, sb, sizeof sb),
+                 elpis_name_str(&v->cur, cb, sizeof cb));
+    }
+}
+
 /* At least one RRset needs a verdict, and every one of them has it. */
 static int all_settled(elpis_task_t *t, val_t *v)
 {
@@ -2719,6 +2971,23 @@ static int all_settled(elpis_task_t *t, val_t *v)
         n++;
     }
     return n > 0;
+}
+
+/*
+ * Is the denial at the end of the chain good in itself?  Asked when the
+ * answer as a whole is insecure, which it is by its weakest link: an unsigned
+ * CNAME says nothing of a target in a signed zone, and its denial, unproven,
+ * must not be handed to someone who asks for that target directly.
+ */
+static int denial_stands(elpis_task_t *t, const val_t *v)
+{
+    unsigned i;
+
+    if (target_answered(t) || !denial_soa(t, &i) || i >= VAL_MAX_SETS)
+        return 0;
+    if (v->status[i] == SS_INSECURE)
+        return 1;                       /* an unsigned zone: nothing to prove */
+    return v->status[i] == SS_SECURE && check_denial(t, &t->qname) != 0;
 }
 
 static void tally(elpis_task_t *t, val_t *v)
@@ -2775,6 +3044,13 @@ static void tally(elpis_task_t *t, val_t *v)
         return;
     }
     if (ninsecure > 0 || nsecure == 0) {
+        t->denial_ok = denial_stands(t, v) ? 1u : 0u;
+        val_done(t, ELPIS_SEC_INSECURE, -1);
+        return;
+    }
+
+    if (v->bare != 0 &&
+        (v->bare_insecure || !t->w->ctx->conf.harden_dnssec_stripped)) {
         val_done(t, ELPIS_SEC_INSECURE, -1);
         return;
     }
@@ -2799,9 +3075,11 @@ static void tally(elpis_task_t *t, val_t *v)
         return;
     }
     case ELPIS_NSEC3_OPTOUT_PROOF:
+        t->denial_ok = 1;
         val_done(t, ELPIS_SEC_INSECURE, -1);    /* RFC 5155 section 9.2 */
         return;
     default:
+        t->denial_ok = 1;
         val_done(t, ELPIS_SEC_SECURE, -1);
     }
 }
@@ -2874,6 +3152,15 @@ static void val_step(elpis_task_t *t)
                 v->stage = VS_TALLY;
                 continue;
             }
+            if (v->nsigners > 0 && denied_bare(t)) {
+                unsigned k;
+                for (k = 0; k < v->nsigners; k++)
+                    if (elpis_name_eq(&v->signers[k], &t->qname))
+                        break;
+                if (k == v->nsigners && k < VAL_MAX_SIGNERS)
+                    v->signers[v->nsigners++] = t->qname;
+                v->bare = k + 1u;       /* no room: never proven insecure */
+            }
             if (v->nsigners == 0) {
                 /*
                  * Nothing is signed.  Decide between "the zone is unsigned"
@@ -2934,6 +3221,8 @@ static void val_step(elpis_task_t *t)
             }
             if (rc == ELPIS_ENOTFOUND) {
                 mark_insecure_for_current(t, v);
+                if (v->bare == v->si + 1u)
+                    v->bare_insecure = 1;
                 v->stage = VS_VERIFY;
                 continue;
             }
@@ -3140,6 +3429,8 @@ static void val_step(elpis_task_t *t)
                 }
                 if (rc == ELPIS_ENOTFOUND) {
                     mark_insecure_for_current(t, v);
+                    if (v->bare == v->si + 1u)
+                        v->bare_insecure = 1;
                     v->stage = VS_VERIFY;
                     continue;
                 }
@@ -3176,10 +3467,14 @@ static void val_step(elpis_task_t *t)
                         continue;
                     verify_for_current(t, v);   /* judged now, as it is */
                 }
-            } else
+            } else if (v->cut[v->si] || !c->harden_dnssec_stripped)
                 mark_insecure_for_current(t, v);
+            else
+                mark_unreached_for_current(t, v);
             if (v->probe[v->si])
                 classify_unsigned_for_current(t, v, reached);
+            if (v->bare == v->si + 1u && v->cut[v->si])
+                v->bare_insecure = 1;
 
             v->si++;
             if (v->si < v->nsigners) {
@@ -3187,6 +3482,8 @@ static void val_step(elpis_task_t *t)
                     elpis_ta_closest(w->ctx->ta, &v->signers[v->si]);
                 if (anchor == NULL) {
                     mark_insecure_for_current(t, v);
+                    if (v->bare == v->si + 1u)
+                        v->bare_insecure = 1;
                     if (v->probe[v->si])
                         classify_unsigned_for_current(t, v, 0);
                     v->stage = VS_VERIFY;   /* falls through to the next one */

@@ -322,6 +322,14 @@ struct elpis_task {
      * SERVFAIL, but only one of them is an attack.
      */
     unsigned        val_unavailable : 1;
+    /*
+     * The denial this resolution filed in the RRset cache, as a digest of
+     * it (0: none), and whether the validator found that denial good on its
+     * own account.  With both, task_finish() marks the cached copy
+     * ELPIS_RRF_JUDGED.
+     */
+    unsigned        denial_ok : 1;
+    uint64_t        denial_tag;
     /* An RFC 8509 sentinel answered SERVFAIL on purpose: no failure at all,
      * so the failure cache in server.c leaves it alone. */
     unsigned        sentinel_fail : 1;

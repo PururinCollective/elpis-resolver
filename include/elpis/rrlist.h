@@ -36,6 +36,13 @@ typedef struct {
      * subnet alone and never goes into the shared RRset cache.
      */
     uint8_t  tailored;
+    /*
+     * The verdict (elpis_sec_t) the RRset cache held on this record, or 0 for
+     * one off the wire.  A wildcard's proof is not cached with it, so when an
+     * answer rebuilt from the cache is validated again, a wildcard's part in
+     * it keeps the verdict it had instead of being asked for proof twice.
+     */
+    uint8_t  cached_sec;
 } elpis_trr_t;
 
 /*
@@ -56,6 +63,7 @@ typedef struct {
      * before each add, or the record is marked as unknown provenance. */
     uint8_t      zone_labels;
     uint8_t      tailored;        /* the same, for elpis_trr_t.tailored */
+    uint8_t      cached_sec;      /* and for elpis_trr_t.cached_sec */
 } elpis_rrlist_t;
 
 void elpis_rrlist_init(elpis_rrlist_t *l);

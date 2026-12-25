@@ -34,6 +34,30 @@ static const uint8_t *nsec_bitmap(const elpis_denial_rr_t *r, size_t *len)
     return r->rd + used;
 }
 
+static int bitmap_has(const elpis_denial_rr_t *r, uint16_t type)
+{
+    size_t blen;
+    const uint8_t *bm = nsec_bitmap(r, &blen);
+    if (bm == NULL)
+        return 0;
+    return elpis_bitmap_has(bm, blen, type);
+}
+
+/*
+ * Names below a delegation, or below a DNAME, are not this zone's to deny.
+ * The NSEC there sorts just before all of them and so seems to cover them:
+ * the parent's own genuine NSEC at example.se would show that no name under a
+ * signed example.se exists.  RFC 6840 section 4.1.
+ */
+static int hands_off(const elpis_denial_rr_t *r, const elpis_name_t *name)
+{
+    if (name->labels <= r->owner.labels ||
+        !elpis_name_is_subdomain(name, &r->owner))
+        return 0;
+    return bitmap_has(r, ELPIS_T_DNAME) ||
+           (bitmap_has(r, ELPIS_T_NS) && !bitmap_has(r, ELPIS_T_SOA));
+}
+
 /*
  * True when `name` falls strictly between the NSEC owner and its next name.
  * The last NSEC in a zone wraps around, so owner >= next means "everything
@@ -44,7 +68,7 @@ int elpis_nsec_covers(const elpis_denial_rr_t *r, const elpis_name_t *name)
     elpis_name_t next;
     int c_owner, c_next;
 
-    if (!nsec_next(r, &next))
+    if (!nsec_next(r, &next) || hands_off(r, name))
         return 0;
 
     c_owner = elpis_name_canon_cmp(&r->owner, name);
@@ -59,15 +83,6 @@ int elpis_nsec_covers(const elpis_denial_rr_t *r, const elpis_name_t *name)
 static int nsec_matches(const elpis_denial_rr_t *r, const elpis_name_t *name)
 {
     return elpis_name_eq(&r->owner, name);
-}
-
-static int bitmap_has(const elpis_denial_rr_t *r, uint16_t type)
-{
-    size_t blen;
-    const uint8_t *bm = nsec_bitmap(r, &blen);
-    if (bm == NULL)
-        return 0;
-    return elpis_bitmap_has(bm, blen, type);
 }
 
 /*
@@ -237,6 +252,29 @@ int elpis_nsec_proves_insecure_deleg(const elpis_denial_rr_t *rrs, unsigned n,
         return bitmap_has(&rrs[i], ELPIS_T_NS);
     }
     return 0;                           /* no NSEC for the name: prove nothing */
+}
+
+/*
+ * One NSEC has to do both halves: cover the name, and show through its two
+ * ends that nothing closer to the name than the wildcard's parent exists.
+ * An end sharing more labels with the name than that parent has is such a
+ * thing -- and an end below the name makes it an empty non-terminal, which
+ * exists, and which no wildcard answers for.
+ */
+int elpis_nsec_proves_wildcard(const elpis_denial_rr_t *rrs, unsigned n,
+                               const elpis_name_t *name, unsigned labels)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        elpis_name_t next;
+        if (!elpis_nsec_covers(&rrs[i], name) || !nsec_next(&rrs[i], &next))
+            continue;
+        if (elpis_name_common_labels(&rrs[i].owner, name) <= labels &&
+            elpis_name_common_labels(&next, name) <= labels)
+            return 1;
+    }
+    return 0;
 }
 
 int elpis_nsec_proves_no_ds(const elpis_denial_rr_t *rrs, unsigned n,

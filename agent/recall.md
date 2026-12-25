@@ -152,6 +152,30 @@ when you learn something that isn't obvious from the code or `CHANGELOG.md`.
 | After validation | The validator gathers records by owner and type, whatever their order. Child tasks (DNSKEY, DS) also pass through it, which is harmless: their records share one owner, and the reorder is stable. |
 | Live check | A scratch instance with `ecs: yes` gave 0/46 Roblox names out of order, cold and cached, over UDP and TCP (every instance in production: 23/46). Signed chains (`www.ietf.org`, `www.isc.org`) still validate with AD. A DNAME was checked only in `test_chain_order`: the live test zone tried was bogus on 1.1.1.1 too. |
 
+### Whose signature, and wildcard proofs (unreleased, 2026-12-25)
+
+| decision | why |
+|---|---|
+| `elpis_rrsig_fits()`: owner at or below the signer, Labels not below the signer's, never an expanded NSEC/NSEC3. Asked in `elpis_rrset_validate()` (which also wants signer = the key set's zone) and in `set_signer()` | Found while checking the user's question about CVE-2026-11721. That attack needs RFC 8198, which Elpis lacks, but a sibling name signed by any signed zone came out SECURE. In `set_signer()` too, or a junk RRSIG naming an unsigned zone makes a signed name insecure instead of bogus. |
+| `mark_unreached_for_current()`: signer not reached and no cut proven is bogus | It was insecure, so naming the record's own owner as signer got round the check above. The same test unsigned sets already had. |
+| Wildcard proof looked for in the reply (`copy_wildcard_proof()`), not kept in the RRset cache. `wildcard_usable()` makes an unjudged expansion a cache miss, and any expansion for a DO client | Keeping it would change the cache's layout. Asked of cached copies without this, it would be a false SERVFAIL like the outlook.com ones. |
+| `elpis_trr_t.cached_sec`: a cached expansion keeps its verdict when its chain is validated again | A judged wildcard CNAME in front of an unjudged target sends the whole chain back to the validator, without the proof. |
+| Opt-out, or more than 100 iterations: insecure, not bogus | RFC 5155 section 9.2, RFC 9276. |
+| A new Elpis forwarding to 2.7.2 or older: SERVFAIL for signed wildcard names | Seen live. The old one drops the proof; any validator behind it has the same trouble. Not worked around: a missing proof is what an attack looks like. |
+| Live check | 72 names, 792 questions, old and new builds side by side: no rcode or answer changed. AD on Outlook names differs from one query to the next on both builds and on 1.1.1.1: it follows the CNAME, `atm2.outlook.mira...` signed, `shed.outlook.acdc...` not. |
+| `check_denial()` asks about `t->qname`, the chain's target, with only the NSEC/NSEC3 signed by the zone whose SOA came with the denial | A CNAME in the answer section counted as an answer. The first signer is the CNAME's zone, not the target's, and an earlier link may have brought NSEC records of its own. |
+| A target denied with no SOA (`denied_bare()`) gets a walk of its own: insecure if a cut is proven, else bogus | An unsigned zone may do that, and `synth_nodata()` does. Calling it bogus outright would be a false SERVFAIL. |
+| NXDOMAIN on a CNAME reply is ignored and the CNAME followed | The rcode is unsigned. Costs one query for a dangling CNAME, and the denial then has an SOA to be cached by. |
+| `denial_usable()`: a cached denial doesn't end a chain with an unjudged link in it. `t->sec` goes back to unchecked at each CNAME or DNAME off the wire | The denial's proof isn't replayed, so the chain was sent out unvalidated. |
+| `hands_off()` in nsec.c, and the same in `find_closest_encloser()` | RFC 6840 section 4.1, RFC 5155 section 8.3. |
+| Live check of the denial work | 112 names, 1,344 questions, mostly types an alias's target lacks, against the build before it: no rcode or answer changed. 33 differed in AD only: an unsigned CDN target, or a cached denial, which has no AD. |
+| `ELPIS_RRF_JUDGED` on a cached denial; without it `denial_usable()` makes it a miss for anyone who didn't set CD | `cache_negative()` files a denial before any verdict, and `cache_try()` answered from it: after `dig +cd` for a name under `dnssec-failed.org`, the next client got NXDOMAIN, not SERVFAIL. |
+| A flag, not a verdict in `sec` | INSECURE on a DS denial already means a proven unsigned cut (`note_unsigned_zone()`, `below_unsigned_cut()`). Writing it there for any insecure answer would switch validation off below. |
+| Judged on the denial itself (`denial_stands()`), not the answer | An unsigned CNAME makes the whole answer insecure without its target's denial being looked at. |
+| `denial_mark()` compares a digest first | A CD client can replace the cached denial while the validator waits on a key. `test_signer_zone` covers that race on one worker thread, not with two at once. |
+| DS/DNSKEY children, warming and `dnssec-permissive` are exempt | The first are proven by the walk itself; none of the others would ever be judged, so they'd ask again every time. |
+| Live check | The same 112 names and 1,344 questions: no rcode or answer changed, but `usda.gov` HTTPS timed out at dig's 12 s. Asked again with 25 s on three fresh instances of each build, both give SERVFAIL after 10-11 s: its servers don't answer. |
+
 ### Older ones
 
 | decision | why |

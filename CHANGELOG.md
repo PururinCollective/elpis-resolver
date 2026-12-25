@@ -14,6 +14,51 @@ on the status page shows it, and so does the identity probe:
 nslookup -q=txt elpis.sakurako.oomuro 127.0.0.1
 ```
 
+## Unreleased
+
+### Security
+
+**A signature is now only believed for names inside its signer's zone.**
+Elpis checked an RRSIG with the keys of whatever zone it named, and never
+asked whether that zone holds the record. Someone able to alter or forge
+replies on the way to Elpis could sign any name with the key of any signed
+zone they owned, and Elpis called it secure, with AD. Now the signer must be
+the name or a parent of it, and the Labels field may not reach above the
+signer. A signer for which neither keys nor an unsigned delegation can be
+proven is bogus; it used to count as insecure.
+
+The missing Labels check is the one behind CVE-2026-11721 (BIND) and
+CVE-2026-52688 (PowerDNS Recursor). That attack also needs answers built
+from cached NSEC records (RFC 8198), which Elpis doesn't do.
+
+**A wildcard's answer now needs proof that the name itself doesn't exist**
+(RFC 4035 section 5.3.4). A genuine `*.example.com` record could be replayed
+over a `www.example.com` that exists. A client that sets DO now gets that
+proof too, in the authority section.
+
+**"No such name" at the end of a CNAME now has to be proven for the CNAME's
+target.** Any CNAME in the answer used to end the check, so behind a signed
+one a target could be denied by an unrelated NSEC record, or by the
+unsigned NXDOMAIN code alone, and the client got it with AD. NXDOMAIN on the
+reply that carries a CNAME is no longer believed either: Elpis follows the
+CNAME and asks the target's own zone.
+
+**A parent zone's NSEC or NSEC3 at a delegation no longer denies names below
+it** (RFC 6840 section 4.1). It is genuine and seems to cover them, so it
+could be replayed to deny any name in a signed child zone.
+
+**A denial nobody validated is no longer served from the cache.** A client
+that turns checking off (`dig +cd`) gets its answer unchecked, but a "no such
+name" or "no such data" it brought in was then given to every other client.
+For a name under `dnssec-failed.org` that turned SERVFAIL into NXDOMAIN. The
+same happened to a target behind an unsigned CNAME. Such a denial is now
+asked for again, and validated, before anyone who didn't set CD gets it.
+
+> [!IMPORTANT]
+> If one Elpis forwards to another (`forward-zone:`), update the one being
+> asked first. Older versions leave the proof out, so a newer Elpis behind
+> one answers SERVFAIL, EDE 12, for signed wildcard names.
+
 ## 2.7.2 "Stepping Stones" — 2026-12-11
 
 Stepping stones only get you across when each one is where the last one

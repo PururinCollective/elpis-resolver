@@ -235,6 +235,13 @@ static int find_closest_encloser(const elpis_denial_rr_t *rrs, unsigned n,
                     (o.saltlen && memcmp(o.salt, params->salt, o.saltlen) != 0))
                     continue;
                 if (n3_matches(&o, h, hlen)) {
+                    /* Not this zone's to deny below a cut or a DNAME: RFC
+                     * 5155 section 8.3, and hands_off() in nsec.c. */
+                    if (cur.labels < qname->labels &&
+                        (elpis_bitmap_has(o.bitmap, o.bitmaplen, ELPIS_T_DNAME) ||
+                         (elpis_bitmap_has(o.bitmap, o.bitmaplen, ELPIS_T_NS) &&
+                          !elpis_bitmap_has(o.bitmap, o.bitmaplen, ELPIS_T_SOA))))
+                        return -1;
                     *ce_out = cur;
                     return (int)cur.labels;
                 }
@@ -411,6 +418,30 @@ int elpis_nsec3_proves_nodata(const elpis_denial_rr_t *rrs, unsigned n,
             return 0;
         return opt_out ? ELPIS_NSEC3_OPTOUT_PROOF : 1;
     }
+}
+
+/*
+ * The wildcard's signature already shows its parent exists, so all that is
+ * left is the next closer name: one label below that parent, towards `name`.
+ */
+int elpis_nsec3_proves_wildcard(const elpis_denial_rr_t *rrs, unsigned n,
+                                const elpis_name_t *name, unsigned labels,
+                                const elpis_name_t *zone)
+{
+    n3_t params;
+    elpis_name_t nc;
+    int opt_out = 0;
+
+    if (n == 0 || !pick_params(rrs, n, zone, &params))
+        return 0;
+    if (params.iterations > ELPIS_NSEC3_MAX_ITER)
+        return ELPIS_NSEC3_OPTOUT_PROOF;    /* RFC 9276 section 3.2 */
+    if (labels >= name->labels ||
+        elpis_name_suffix(name, labels + 1u, &nc) != 0)
+        return 0;
+    if (!covered_by_any(rrs, n, zone, &params, &nc, &opt_out))
+        return 0;
+    return opt_out ? ELPIS_NSEC3_OPTOUT_PROOF : 1;
 }
 
 /* See elpis_nsec_proves_insecure_deleg().  Opt-out (RFC 5155 section 6) is
